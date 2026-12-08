@@ -5,3 +5,5 @@
 # them) move when the monthly sweep runs the same command with --upgrade.
 -r req.txt
 pyinstaller>=6.22.3
+# macOS only: global ⌘⇧D / ⌘⇧A hotkeys via NSEvent (ignored on other platforms)
+pyobjc-framework-Cocoa>=11.0; sys_platform == "darwin"
