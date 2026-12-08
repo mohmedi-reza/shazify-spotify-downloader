@@ -1,0 +1,15 @@
+{
+  "name": "shazify-web-app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Web application monorepo for Shazify (backend + webclient)",
+  "scripts": {
+    "dev:backend": "cd shazify-backend && python app.py",
+    "dev:webclient": "cd shazify-webclient && npm run dev",
+    "build:webclient": "cd shazify-webclient && npm run build",
+    "lint:webclient": "cd shazify-webclient && npm run lint",
+    "typecheck:webclient": "cd shazify-webclient && npm run typecheck",
+    "format:webclient": "cd shazify-webclient && npm run format",
+    "format:check:webclient": "cd shazify-webclient && npm run format:check"
+  }
+}

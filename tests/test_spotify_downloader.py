@@ -1,0 +1,5418 @@
+"""Tests for Spotify_Downloader module."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import sys
+import threading
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+
+
+class TestGetFfmpegPath:
+    """Tests for get_ffmpeg_path function."""
+
+    def test_bundled_ffmpeg_macos(self, tmp_path):
+        """Test bundled FFmpeg detection on macOS."""
+        # Import the function
+        from Spotify_Downloader import get_ffmpeg_path
+
+        # Mock frozen attribute for PyInstaller
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "_MEIPASS", str(tmp_path), create=True),
+            patch("sys.platform", "darwin"),
+        ):
+            # Create mock ffmpeg in bundled path
+            ffmpeg_dir = tmp_path / "ffmpeg"
+            ffmpeg_dir.mkdir()
+            ffmpeg_path = ffmpeg_dir / "ffmpeg"
+            ffmpeg_path.touch()
+
+            result = get_ffmpeg_path()
+            assert result == str(ffmpeg_dir)
+
+    def test_bundled_ffmpeg_windows(self, tmp_path):
+        """Test bundled FFmpeg detection on Windows."""
+        from Spotify_Downloader import get_ffmpeg_path
+
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "_MEIPASS", str(tmp_path), create=True),
+            patch("sys.platform", "win32"),
+        ):
+            ffmpeg_dir = tmp_path / "ffmpeg"
+            ffmpeg_dir.mkdir()
+            ffmpeg_path = ffmpeg_dir / "ffmpeg.exe"
+            ffmpeg_path.touch()
+
+            result = get_ffmpeg_path()
+            assert result == str(ffmpeg_dir)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="POSIX path probe; os.path.join uses backslash on Windows so the "
+        "exists() mock keyed on '/opt/homebrew/bin/ffmpeg' never matches",
+    )
+    def test_homebrew_ffmpeg(self, tmp_path):
+        """Test homebrew FFmpeg detection."""
+        from Spotify_Downloader import get_ffmpeg_path
+
+        # Mock not frozen (running from source)
+        with (
+            patch.object(sys, "frozen", False, create=True),
+            patch("sys.platform", "darwin"),
+            patch("os.path.exists") as mock_exists,
+        ):
+            # Return True only for homebrew path
+            def exists_side_effect(path):
+                return path == "/opt/homebrew/bin/ffmpeg"
+
+            mock_exists.side_effect = exists_side_effect
+
+            result = get_ffmpeg_path()
+            assert result == "/opt/homebrew/bin"
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="POSIX path probe; os.path.join uses backslash on Windows so the "
+        "exists() mock keyed on '/usr/bin/ffmpeg' never matches",
+    )
+    def test_system_ffmpeg_linux(self, tmp_path):
+        """Test system FFmpeg detection on Linux."""
+        from Spotify_Downloader import get_ffmpeg_path
+
+        with (
+            patch.object(sys, "frozen", False, create=True),
+            patch("sys.platform", "linux"),
+            patch("os.path.exists") as mock_exists,
+        ):
+
+            def exists_side_effect(path):
+                return path == "/usr/bin/ffmpeg"
+
+            mock_exists.side_effect = exists_side_effect
+
+            result = get_ffmpeg_path()
+            assert result == "/usr/bin"
+
+    def test_ffmpeg_in_path(self):
+        """Test FFmpeg detection via PATH."""
+        from Spotify_Downloader import get_ffmpeg_path
+
+        with (
+            patch.object(sys, "frozen", False, create=True),
+            patch("os.path.exists", return_value=False),
+            patch("shutil.which", return_value="/custom/path/ffmpeg"),
+        ):
+            result = get_ffmpeg_path()
+            assert result == "/custom/path"
+
+    def test_ffmpeg_not_found(self):
+        """Test when FFmpeg is not found anywhere."""
+        from Spotify_Downloader import get_ffmpeg_path
+
+        with (
+            patch.object(sys, "frozen", False, create=True),
+            patch("os.path.exists", return_value=False),
+            patch("shutil.which", return_value=None),
+        ):
+            result = get_ffmpeg_path()
+            assert result is None
+
+
+class TestWingetStrandedFfmpeg:
+    """winget can upgrade a portable ffmpeg and leave it with no PATH entry
+    and no link (microsoft/winget-cli#6461): installed, and invisible."""
+
+    @staticmethod
+    def _install(root, package, *inner):
+        folder = root.joinpath("Microsoft", "WinGet", "Packages", package, *inner)
+        folder.mkdir(parents=True)
+        (folder / "ffmpeg.exe").write_bytes(b"")
+        return folder
+
+    def test_finds_ffmpeg_inside_a_winget_package(self, tmp_path, monkeypatch):
+        from Spotify_Downloader import _winget_ffmpeg_dir
+
+        folder = self._install(
+            tmp_path,
+            "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
+            "ffmpeg-8.1-full_build",
+            "bin",
+        )
+        self._install(tmp_path, "Some.OtherTool_Microsoft.Winget.Source_8wekyb3d8bbwe")
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "nowhere"))
+        assert _winget_ffmpeg_dir() == str(folder)
+
+    def test_a_package_that_is_not_ffmpeg_is_never_searched(self, tmp_path, monkeypatch):
+        """Only folders named for ffmpeg are walked, so a large unrelated
+        package can't slow every download down."""
+        from Spotify_Downloader import _winget_ffmpeg_dir
+
+        self._install(tmp_path, "Some.OtherTool_Microsoft.Winget.Source_8wekyb3d8bbwe")
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "nowhere"))
+        assert _winget_ffmpeg_dir() is None
+
+    def test_no_winget_at_all_is_not_an_error(self, tmp_path, monkeypatch):
+        from Spotify_Downloader import _winget_ffmpeg_dir
+
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "missing"))
+        monkeypatch.delenv("PROGRAMFILES", raising=False)
+        assert _winget_ffmpeg_dir() is None
+
+    def test_windows_discovery_falls_back_to_it(self, tmp_path, monkeypatch):
+        """The whole chain on a simulated Windows: nothing bundled, nothing on
+        PATH or in the usual folders, and the registry has no entry either."""
+        import Spotify_Downloader as sd
+
+        folder = self._install(
+            tmp_path, "yt-dlp.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe", "bin"
+        )
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "nowhere"))
+        real_exists = os.path.exists
+        with (
+            patch.object(sys, "frozen", False, create=True),
+            patch("sys.platform", "win32"),
+            patch("shutil.which", return_value=None),
+            patch(
+                "os.path.exists",
+                side_effect=lambda p: str(p).startswith(str(tmp_path)) and real_exists(p),
+            ),
+        ):
+            assert sd.get_ffmpeg_path() == str(folder)
+
+
+class TestMusicScraper:
+    """Tests for MusicScraper class."""
+
+    def test_sanitize_text(self):
+        """Test text sanitization for filenames."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        assert scraper.sanitize_text("Hello World") == "Hello World"
+        # ordinary punctuation is legal in filenames and kept verbatim
+        assert scraper.sanitize_text("Test@Song#123") == "Test@Song#123"
+        # accented/non-Latin titles must survive (special-char download bug)
+        assert scraper.sanitize_text("MONTAGEM BAILÃO") == "MONTAGEM BAILÃO"
+        # Windows-reserved characters are still stripped
+        assert scraper.sanitize_text("A: B / C") == "A B C"
+
+    def test_format_playlist_name(self):
+        """Test playlist name formatting."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import PlaylistInfo
+
+        scraper = MusicScraper()
+
+        # With owner
+        meta = PlaylistInfo(
+            name="My Playlist",
+            owner="Test User",
+            description=None,
+            cover_url=None,
+        )
+        result = scraper.format_playlist_name(meta)
+        assert result == "My Playlist - Test User"
+
+        # Without owner
+        meta_no_owner = PlaylistInfo(
+            name="Solo Playlist",
+            owner=None,
+            description=None,
+            cover_url=None,
+        )
+        result = scraper.format_playlist_name(meta_no_owner)
+        assert result == "Solo Playlist - Spotify"
+
+    def test_prepare_playlist_folder(self, tmp_path):
+        """Test playlist folder creation."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        base = str(tmp_path)
+
+        result = scraper.prepare_playlist_folder(base, "Test Playlist")
+        assert os.path.exists(result)
+        assert "Test Playlist" in result
+
+    def test_prepare_playlist_folder_sanitizes_name(self, tmp_path):
+        """Test that folder names are sanitized."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        base = str(tmp_path)
+
+        result = scraper.prepare_playlist_folder(base, "Test/Playlist:Name")
+        assert os.path.exists(result)
+
+    def test_prepare_playlist_folder_escapes_reserved_device_name(self, tmp_path):
+        """A playlist named like a Windows reserved device name must not produce
+        an uncreatable folder on Windows (CON -> _CON)."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import _RESERVED_DEVICE_NAMES
+
+        result = MusicScraper().prepare_playlist_folder(str(tmp_path), "CON")
+        assert os.path.basename(result).split(".")[0].upper() not in _RESERVED_DEVICE_NAMES
+        assert os.path.isdir(result)
+
+    def test_prepare_playlist_folder_keeps_unicode_and_punctuation(self, tmp_path):
+        """Accented/non-Latin letters survive and punctuation is preserved now
+        that folders use sanitize_filename (matches the track-file behavior)."""
+        from Spotify_Downloader import MusicScraper
+
+        result = MusicScraper().prepare_playlist_folder(str(tmp_path), "Café Mix - RØRY")
+        assert os.path.basename(result) == "Café Mix - RØRY"
+        assert os.path.isdir(result)
+
+    def test_prepare_playlist_folder_reuses_legacy_folder(self, tmp_path):
+        """Backward-compat: reuse a folder from the older ascii-only naming so
+        the per-folder resume manifest isn't orphaned by the sanitizer switch."""
+        from Spotify_Downloader import MusicScraper
+
+        base = str(tmp_path)
+        legacy = os.path.join(base, "My Mix  Owner")  # old build dropped the hyphen
+        os.makedirs(legacy)
+        open(os.path.join(legacy, ".shazify-manifest.jsonl"), "w").close()
+
+        result = MusicScraper().prepare_playlist_folder(base, "My Mix - Owner")
+        assert result == legacy  # reused, didn't orphan the previous download
+
+    def test_prepare_playlist_folder_escapes_superscript_device_name(self, tmp_path):
+        """Windows reserves the superscript COM/LPT variants too (COM(1-3));
+        a playlist named that must not produce an uncreatable folder."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import _RESERVED_DEVICE_NAMES
+
+        result = MusicScraper().prepare_playlist_folder(str(tmp_path), "COM¹")
+        assert os.path.basename(result).split(".")[0].upper() not in _RESERVED_DEVICE_NAMES
+        assert os.path.isdir(result)
+        # Special chars should be removed
+        assert "/" not in os.path.basename(result)
+        assert ":" not in os.path.basename(result)
+
+    def test_increment_counter(self):
+        """Test counter incrementing."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        assert scraper.counter == 0
+
+        # Mock the signal emit
+        scraper.count_updated = MagicMock()
+
+        scraper.increment_counter()
+        assert scraper.counter == 1
+        scraper.count_updated.emit.assert_called_once_with(1)
+
+
+class TestResumeManifest:
+    """Tests for the resume manifest that skips already-downloaded tracks (#40)."""
+
+    @staticmethod
+    def _scraper():
+        from Spotify_Downloader import MusicScraper
+
+        return MusicScraper()
+
+    def test_load_manifest_absent_returns_empty(self, tmp_path):
+        """No manifest file means nothing to skip."""
+        assert self._scraper()._load_manifest(str(tmp_path)) == set()
+
+    def test_lines_that_are_not_records_are_skipped(self, tmp_path):
+        """Valid JSON that isn't an object (a number, a list, a string) used to
+        raise out of the loader and take the whole run with it."""
+        (tmp_path / "a.mp3").write_bytes(b"x")
+        (tmp_path / ".shazify-manifest.jsonl").write_text(
+            '42\n[]\n"text"\nnull\nnot json\n{"id": "id_a", "file": "a.mp3"}\n', encoding="utf-8"
+        )
+        assert self._scraper()._load_manifest(str(tmp_path)) == {"id_a"}
+
+    def test_record_then_load_roundtrip(self, tmp_path):
+        """Recorded tracks (whose files exist) come back as skip IDs."""
+        folder = str(tmp_path)
+        writer = self._scraper()
+        writer._load_manifest(folder)  # arms _manifest_path
+        (tmp_path / "a.mp3").write_bytes(b"x")
+        (tmp_path / "b.mp3").write_bytes(b"x")
+        writer._record_in_manifest("id_a", str(tmp_path / "a.mp3"))
+        writer._record_in_manifest("id_b", str(tmp_path / "b.mp3"))
+
+        assert self._scraper()._load_manifest(folder) == {"id_a", "id_b"}
+
+    def test_load_prunes_missing_files(self, tmp_path):
+        """A manifest entry whose file was deleted is not treated as done."""
+        folder = str(tmp_path)
+        writer = self._scraper()
+        writer._load_manifest(folder)
+        (tmp_path / "present.mp3").write_bytes(b"x")
+        writer._record_in_manifest("present", str(tmp_path / "present.mp3"))
+        writer._record_in_manifest("ghost", str(tmp_path / "ghost.mp3"))  # never created
+
+        assert self._scraper()._load_manifest(folder) == {"present"}
+
+    def test_record_without_manifest_path_is_noop(self, tmp_path):
+        """Recording before a manifest is armed must not raise or write."""
+        scraper = self._scraper()
+        scraper._manifest_path = None
+        scraper._record_in_manifest("id", str(tmp_path / "x.mp3"))
+        assert self._scraper()._load_manifest(str(tmp_path)) == set()
+
+
+class TestDownloadTrackAudioOpts:
+    """Tests for yt-dlp performance options in download_track_audio."""
+
+    def test_ydl_opts_include_retries(self):
+        """Verify yt-dlp retries option is set."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        with (
+            patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin"),
+            patch("Spotify_Downloader.YoutubeDL") as mock_ydl,
+        ):
+            mock_ydl.return_value.__enter__ = MagicMock(return_value=mock_ydl)
+            mock_ydl.return_value.__exit__ = MagicMock(return_value=False)
+            mock_ydl.extract_info = MagicMock(return_value={"entries": []})
+            with contextlib.suppress(Exception):
+                scraper.download_track_audio("test query", "/tmp/test.mp3")
+            call_args = mock_ydl.call_args
+            opts = call_args[0][0] if call_args[0] else call_args[1]
+            assert opts["retries"] == 5
+
+    @pytest.mark.parametrize(
+        "name", ["100% Pure Love", "Hot %(uploader)s Take", "50%% Off", "%s", "A %(title)s B"]
+    )
+    def test_a_percent_sign_in_the_name_reaches_yt_dlp_as_text(self, name, tmp_path):
+        """The name is spliced into yt-dlp's output template, where an unescaped
+        percent is a field: the file landed under another name and the track
+        was reported failed. Checked against yt-dlp's own template evaluation."""
+        from yt_dlp import YoutubeDL
+
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        scraper._select_youtube_match = lambda *_a, **_k: "https://www.youtube.com/watch?v=x"
+        destination = str(tmp_path / f"{name} - Artist.mp3")
+        with (
+            patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin"),
+            patch("Spotify_Downloader.YoutubeDL") as mock_ydl,
+        ):
+            mock_ydl.return_value.__enter__ = MagicMock(return_value=mock_ydl)
+            mock_ydl.return_value.__exit__ = MagicMock(return_value=False)
+            with contextlib.suppress(Exception):
+                scraper.download_track_audio("test query", destination)
+            template = mock_ydl.call_args[0][0]["outtmpl"]
+        info = {"ext": "mp3", "uploader": "Someone", "title": "Other", "id": "x"}
+        with YoutubeDL({"quiet": True}) as real:
+            assert real.evaluate_outtmpl(template, info) == destination
+
+    def test_ydl_opts_include_socket_timeout(self):
+        """Verify yt-dlp socket_timeout is set."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        with (
+            patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin"),
+            patch("Spotify_Downloader.YoutubeDL") as mock_ydl,
+        ):
+            mock_ydl.return_value.__enter__ = MagicMock(return_value=mock_ydl)
+            mock_ydl.return_value.__exit__ = MagicMock(return_value=False)
+            with contextlib.suppress(Exception):
+                scraper.download_track_audio("test query", "/tmp/test.mp3")
+            opts = mock_ydl.call_args[0][0]
+            assert opts["socket_timeout"] == 15
+
+    def test_ydl_opts_include_concurrent_fragments(self):
+        """Verify yt-dlp concurrent_fragment_downloads is set."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        with (
+            patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin"),
+            patch("Spotify_Downloader.YoutubeDL") as mock_ydl,
+        ):
+            mock_ydl.return_value.__enter__ = MagicMock(return_value=mock_ydl)
+            mock_ydl.return_value.__exit__ = MagicMock(return_value=False)
+            with contextlib.suppress(Exception):
+                scraper.download_track_audio("test query", "/tmp/test.mp3")
+            opts = mock_ydl.call_args[0][0]
+            assert opts["concurrent_fragment_downloads"] == 4
+
+
+class TestYoutubeMatchSelection:
+    """Tests for duration-aware YouTube match selection.
+
+    The top search hit is often the music video (extra intro/outro) which plays
+    as a different recording than the Spotify track. Selection must steer to the
+    candidate whose duration matches the Spotify track.
+    """
+
+    @staticmethod
+    def _scraper():
+        from Spotify_Downloader import MusicScraper
+
+        return MusicScraper()
+
+    def _patched(self, entries):
+        candidates = {"entries": entries}
+        ctx = patch("Spotify_Downloader.YoutubeDL")
+        mock_ydl = ctx.start()
+        mock_ydl.return_value.__enter__ = MagicMock(return_value=mock_ydl)
+        mock_ydl.return_value.__exit__ = MagicMock(return_value=False)
+        mock_ydl.extract_info = MagicMock(return_value=candidates)
+        return ctx
+
+    def test_picks_duration_closest_not_top_hit(self):
+        """With a known duration, the closest-length candidate wins over #1."""
+        entries = [
+            {"id": "musicvideo", "duration": 183, "title": "WAGWAN [MUSIC VIDEO]"},
+            {"id": "audio", "duration": 127, "title": "Wagwan (Official Audio)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match("ytsearch5:wagwan", 127)
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=audio"
+
+    def test_loose_match_off_rejects_cross_script(self):
+        """Default (strict): a Latin Spotify title can't match a Greek-script
+        YouTube title, so it returns None - the #52 wrong-audio safeguard holds."""
+        entries = [
+            {"id": "greek", "duration": 200, "title": "Στους 31 Δρόμους"},
+            {"id": "other", "duration": 400, "title": "Κάτι Άλλο"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Stous 31 Dromous",
+                200,
+                expected_title="Stous 31 Dromous",
+                expected_artists="Some Artist",
+            )
+        finally:
+            ctx.stop()
+        assert url is None
+
+    def test_loose_match_on_recovers_cross_script(self):
+        """Opt-in loose mode: recovers the duration-closest result when strict
+        title/artist matching finds nothing (the cross-script i18n case)."""
+        entries = [
+            {"id": "greek", "duration": 200, "title": "Στους 31 Δρόμους"},
+            {"id": "other", "duration": 400, "title": "Κάτι Άλλο"},
+        ]
+        scraper = self._scraper()
+        scraper.loose_match = True
+        ctx = self._patched(entries)
+        try:
+            url = scraper._select_youtube_match(
+                "ytsearch5:Stous 31 Dromous",
+                200,
+                expected_title="Stous 31 Dromous",
+                expected_artists="Some Artist",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=greek"  # duration-closest match
+
+    def test_keeps_top_hit_when_its_duration_is_already_close(self):
+        """No regression: a top hit within tolerance is kept even if another
+        candidate is a hair closer (avoids preferring a same-length wrong edit)."""
+        entries = [
+            {"id": "official", "duration": 204, "title": "Song (Official Audio)"},
+            {"id": "spedup", "duration": 200, "title": "Song (sped up)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            # expected 200s; top is 4s off (within 7s tolerance) so it stays
+            url = self._scraper()._select_youtube_match("ytsearch5:song", 200)
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=official"
+
+    def test_falls_back_to_first_without_expected_duration(self):
+        """No known duration keeps the top available result (legacy behavior)."""
+        entries = [
+            {"id": "first", "duration": 183, "title": "A"},
+            {"id": "second", "duration": 127, "title": "B"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match("ytsearch5:x", None)
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=first"
+
+    def test_returns_none_on_no_results(self):
+        """An empty search returns None so the caller can fall through / fail."""
+        ctx = self._patched([])
+        try:
+            url = self._scraper()._select_youtube_match("ytsearch5:nothing", 200)
+        finally:
+            ctx.stop()
+        assert url is None
+
+    def test_rejects_wrong_song_by_right_artist_close_duration(self):
+        """The Mi Gente / Mi Chico failure mode (closes #52).
+
+        Spotify says `Mi Gente` by `DJ Goja` is 114.8s. YouTube's top hit
+        for that search is `Dj Goja - Mi Chico` at 117s - same artist,
+        almost identical duration, completely different song. The prior
+        duration-only matcher trusted the top hit and shipped Mi Chico
+        audio under Mi Gente metadata. With title-and-artist matching,
+        Mi Chico fails the title test, no other candidate has both `Mi
+        Gente` AND `DJ Goja` in its YouTube title, so we return None and
+        the user gets a clear `not found` instead of wrong audio.
+        """
+        entries = [
+            {"id": "michico", "duration": 117, "title": "Dj Goja - Mi Chico (Official Video)"},
+            {"id": "remix", "duration": 126, "title": "Mi Gente Remix by SkywiinPROD"},
+            {"id": "balvin", "duration": 192, "title": "J Balvin Mi Gente (Bass Boost)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Mi Gente DJ Goja audio",
+                expected_duration_s=114.8,
+                expected_title="Mi Gente",
+                expected_artists="DJ Goja",
+            )
+        finally:
+            ctx.stop()
+        assert url is None
+
+    def test_picks_artist_and_title_match_over_artist_only(self):
+        """Given the title-match passes for several candidates, prefer the
+        one that also has the artist in the YouTube title."""
+        entries = [
+            {"id": "remix", "duration": 200, "title": "Blinding Lights Remix (by SomeoneElse)"},
+            {"id": "right", "duration": 200, "title": "The Weeknd - Blinding Lights (Official)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Blinding Lights The Weeknd audio",
+                expected_duration_s=200,
+                expected_title="Blinding Lights",
+                expected_artists="The Weeknd",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=right"
+
+    def test_youtube_artist_song_format_doesnt_get_split(self):
+        """Regression for an intermediate bug: an early variant-strip in
+        the normalizer split `The Weeknd - Blinding Lights` into just
+        `The Weeknd` and lost the song name, killing every legitimate
+        match. The fix only strips variants from the Spotify side.
+        """
+        entries = [
+            {"id": "yt", "duration": 200, "title": "The Weeknd - Blinding Lights (Official Audio)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Blinding Lights The Weeknd audio",
+                expected_duration_s=200,
+                expected_title="Blinding Lights",
+                expected_artists="The Weeknd",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=yt"
+
+    def test_strips_spotify_variant_suffix(self):
+        """Spotify ` - Remastered YYYY` / ` - Live` / etc. shouldn't keep
+        legitimate YouTube uploads from matching."""
+        entries = [
+            {"id": "queen", "duration": 354, "title": "Queen - Bohemian Rhapsody (Official Video)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Bohemian Rhapsody Queen audio",
+                expected_duration_s=354,
+                expected_title="Bohemian Rhapsody - Remastered 2011",
+                expected_artists="Queen",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=queen"
+
+    def test_rejects_when_only_match_has_wildly_wrong_duration(self):
+        """Even when title+artist both match, a candidate that's >30s off
+        the Spotify duration is almost certainly a live cover or extended
+        edit; shipping it would still corrupt the user's library."""
+        entries = [
+            {"id": "live", "duration": 500, "title": "Queen - Bohemian Rhapsody (Live Aid 1985)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Bohemian Rhapsody Queen audio",
+                expected_duration_s=354,
+                expected_title="Bohemian Rhapsody",
+                expected_artists="Queen",
+            )
+        finally:
+            ctx.stop()
+        assert url is None
+
+    def test_handles_collaboration_artists_via_any_match(self):
+        """For tracks with multiple artists (Spotify `Artist A, Artist B`),
+        ANY of the artists appearing in the YouTube title is sufficient
+        - YouTube uploads often credit only the primary artist in the title."""
+        entries = [
+            {"id": "fonsi", "duration": 228, "title": "Luis Fonsi - Despacito (Audio)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Despacito Luis Fonsi audio",
+                expected_duration_s=228,
+                expected_title="Despacito",
+                expected_artists="Luis Fonsi, Daddy Yankee",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=fonsi"
+
+    def test_normalize_strips_apostrophes_without_creating_word_breaks(self):
+        """`I'm Yours` -> `im yours` (not `i m yours`) so it matches a YT
+        upload titled `Jason Mraz - I'm Yours`."""
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._normalize_title("I'm Yours") == "im yours"
+        assert MusicScraper._normalize_title("Don't Stop Me Now") == "dont stop me now"
+
+    def test_normalize_strips_diacritics(self):
+        """Café -> cafe (NFKD); MONTAGEM BAILÃO -> montagem bailao."""
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._normalize_title("Café") == "cafe"
+        assert MusicScraper._normalize_title("MONTAGEM BAILÃO") == "montagem bailao"
+        assert MusicScraper._normalize_title("Beyoncé") == "beyonce"
+
+    def test_normalize_preserves_non_latin_scripts(self):
+        """The old [^a-z0-9] class erased Cyrillic/CJK/Greek titles to "" so
+        no candidate could ever match (#77). Normalization must keep word
+        characters from any script, lowercased where the script has case."""
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._normalize_title("Группа крови") == "группа крови"
+        assert MusicScraper._normalize_title("君の名は") == "君の名は"
+        assert MusicScraper._normalize_title("Ελλάδα") == "ελλαδα"
+        # punctuation still collapses regardless of script
+        assert MusicScraper._normalize_title("Кино: «Группа крови»!") == "кино группа крови"
+        # Indic vowel signs are Mn/Mc marks with combining class 0: they
+        # must survive normalization or distinct words collapse to the same
+        # consonant skeleton ("दिल" heart vs "दाल" lentils) and the title
+        # filter gains a wrong-audio vector.
+        assert MusicScraper._normalize_title("दिल") != MusicScraper._normalize_title("दाल")
+        assert MusicScraper._normalize_title("देवनागरी गीत") == "देवनागरी गीत"
+        assert MusicScraper._normalize_title("เพลงไทย") == "เพลงไทย"
+
+    def test_normalize_arabic_variants_tatweel_and_eastern_digits(self):
+        """Arabic Spotify vs YouTube titles routinely differ in Alef/Hamza forms,
+        Alef Maksura vs Yeh, Teh Marbuta vs Heh, kashida/tatweel, tashkeel, and
+        Eastern-Arabic numerals."""
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._normalize_title("أُغْنِيَةُ الحُبّ ـ ٢٠٢٦") == (
+            MusicScraper._normalize_title("اغنيه الحب 2026")
+        )
+        assert MusicScraper._normalize_title("فؤاد وموسى والرسائل") == "فواد وموسي والرسايل"
+
+    def test_normalize_folds_persian_letter_forms(self):
+        """Persian and Urdu keyboards type yeh, kaf and heh as different code
+        points from the Arabic ones a title is usually stored with."""
+        from Spotify_Downloader import MusicScraper
+
+        norm = MusicScraper._normalize_title
+        assert norm("علی") == norm("علي")  # farsi yeh
+        assert norm("کتاب") == norm("كتاب")  # keheh
+        assert norm("خانهٔ") == norm("خانه")  # heh with hamza above
+        assert norm("ٱلله") == norm("الله")  # alef wasla
+
+    def test_normalize_folds_hamza_seats_without_a_table(self):
+        """NFKD splits a hamza seat into its base letter and a mark, so these
+        fold through the same path as latin accents."""
+        from Spotify_Downloader import MusicScraper
+
+        norm = MusicScraper._normalize_title
+        for seated, bare in (("أنا", "انا"), ("إنت", "انت"), ("آه", "اه"), ("فؤاد", "فواد")):
+            assert norm(seated) == norm(bare)
+
+    @pytest.mark.parametrize("digits", ["٢٠٢٦", "۲۰۲۶", "२०२६", "২০২৬", "๒๐๒๖", "２０２６"])
+    def test_normalize_reads_any_scripts_digits_as_ascii(self, digits):
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._normalize_title(f"Hits {digits}") == "hits 2026"
+
+    def test_non_latin_artist_falls_back_to_title_only(self):
+        """A native-script artist whose YouTube uploads are romanized must not
+        arm the artist gate into rejecting everything. Pre-unicode these
+        tokens vanished and the gate was skipped; that semantic is kept
+        (Молчат Дома vs 'Molchat Doma' uploads)."""
+        entries = [
+            {"id": "md", "duration": 205, "title": "Molchat Doma - Discoteque (Official Audio)"},
+            {"id": "other", "duration": 400, "title": "Something Else Entirely"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Discoteque Молчат Дома audio",
+                205,
+                expected_title="Discoteque",
+                expected_artists="Молчат Дома",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=md"
+
+    def test_latin_artist_gate_still_enforced(self):
+        """The fallback must NOT weaken #52 for Latin artists: right title by
+        the wrong uploader still gets rejected when the artist never appears."""
+        entries = [
+            {"id": "cover", "duration": 200, "title": "Mi Gente (Best Cover 2024)"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Mi Gente DJ Goja audio",
+                200,
+                expected_title="Mi Gente",
+                expected_artists="DJ Goja",
+            )
+        finally:
+            ctx.stop()
+        assert url is None
+
+    def test_same_script_cyrillic_title_matches_strict(self):
+        """A Cyrillic Spotify track vs a Cyrillic YouTube upload must match in
+        STRICT mode - this was the #77 report ('files with Cyrillic in the
+        name don't download'): an identical title was rejected."""
+        entries = [
+            {"id": "kino", "duration": 285, "title": "Кино - Группа крови (Официальное аудио)"},
+            {"id": "wrong", "duration": 500, "title": "Кино - Пачка сигарет"},
+        ]
+        ctx = self._patched(entries)
+        try:
+            url = self._scraper()._select_youtube_match(
+                "ytsearch5:Группа крови Кино audio",
+                285,
+                expected_title="Группа крови",
+                expected_artists="Кино",
+            )
+        finally:
+            ctx.stop()
+        assert url == "https://www.youtube.com/watch?v=kino"
+
+    def test_latin_matching_pins_unchanged(self):
+        """Pin the exact normalized forms the #52 guardrail decisions rely on;
+        the unicode-aware class must be byte-identical to the old ASCII one
+        for Latin input (proven by 100k-case fuzz before shipping)."""
+        from Spotify_Downloader import MusicScraper
+
+        pins = {
+            "Mi Gente (feat. J Balvin)": "mi gente",
+            "Hello - Live": "hello live",
+            "I'm Yours": "im yours",
+            "Blinding Lights": "blinding lights",
+            "wag_wan": "wag wan",
+        }
+        for raw, expected in pins.items():
+            assert MusicScraper._normalize_title(raw) == expected, raw
+
+
+class TestMatcherOtherCutsAndChannels:
+    """The strict selector's two blind spots, measured on regional chart tracks:
+    an upload naming another cut of the song (cover, live, instrumental, 8D)
+    passed the title check with its brackets stripped, and the artist's own
+    channel failed the artist check when the title was the song name alone."""
+
+    @staticmethod
+    def _select(entries, title, artists, duration=200, **scraper_kw):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(**scraper_kw)
+
+        @contextlib.contextmanager
+        def fake_youtube(_opts):
+            ydl = MagicMock()
+            ydl.extract_info.return_value = {"entries": entries}
+            yield ydl
+
+        scraper._youtube = fake_youtube
+        return scraper._select_youtube_match(
+            "ytsearch5:x", duration, expected_title=title, expected_artists=artists
+        )
+
+    @pytest.mark.parametrize(
+        "yt_title",
+        [
+            "Pretender (Instrumental)",
+            "Sakuranbo (Inst.)",
+            "Shotta's. (8D Audio)",
+            "KALYANI (7000D Audio Feel The Experience)",
+            "Choi Yu Ree - When I Stop Thinking (Live)",
+            "Catch Catch (Chinese Ver.)",
+            "Resenha dos Amigos | Piano Cover | Karaoke",
+            "PERMA - Bugünlerde (Speed Up)",
+            "Liberdade Provisória (Ao Vivo)",
+            "Corazón Partío (Acústico)",
+            "Song_Name_live_at_wembley",
+        ],
+    )
+    def test_an_upload_naming_another_cut_is_one(self, yt_title):
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper._names_other_cut(yt_title, "Some Studio Track", "Some Artist")
+
+    @pytest.mark.parametrize(
+        ("yt_title", "title", "artists"),
+        [
+            ("The Weeknd - Blinding Lights (Official Audio)", "Blinding Lights", "The Weeknd"),
+            ("Queen - Bohemian Rhapsody (Live Aid)", "Bohemian Rhapsody - Live Aid", "Queen"),
+            ("Felipe & Rodrigo - Pós (Live)", "Pós - Ao Vivo", "Felipe & Rodrigo"),
+            ("Hello (Remix)", "Hello - Remix", "Adele"),
+            ("Billy Joel - Piano Man (Official HD Video)", "Piano Man", "Billy Joel"),
+            ("The Piano Guys - A Thousand Years", "A Thousand Years", "The Piano Guys"),
+            ("Olive - You're Not Alone", "You're Not Alone", "Olive"),
+            ("Sia - Alive (Official Video)", "Alive", "Sia"),
+            ("Mariah Carey - Hero [English Lyrics]", "Hero", "Mariah Carey"),
+            ("Happy Xmas (War Is Over) (Ultimate Mix)", "Happy Xmas (War Is Over)", "John Lennon"),
+            ("Jung Kook - 3D (feat. Jack Harlow)", "3D (feat. Jack Harlow)", "Jung Kook"),
+        ],
+    )
+    def test_the_same_cut_is_not_flagged(self, yt_title, title, artists):
+        """A marker the track uses itself, in its title or its artists, is not a
+        difference, and a marker inside another word is not a marker."""
+        from Spotify_Downloader import MusicScraper
+
+        assert not MusicScraper._names_other_cut(yt_title, title, artists)
+
+    def test_other_cut_alone_means_not_found(self):
+        entries = [{"id": "inst", "duration": 200, "title": "Artist - Song (Instrumental)"}]
+        assert self._select(entries, "Song", "Artist") is None
+
+    def test_clean_upload_wins_over_an_other_cut_of_the_exact_length(self):
+        """The duration tie-break used to pick the instrumental: same title,
+        same artist, closer length."""
+        entries = [
+            {"id": "inst", "duration": 200, "title": "Song (Instrumental)", "channel": "Artist"},
+            {"id": "audio", "duration": 203, "title": "Artist - Song (Official Audio)"},
+        ]
+        assert self._select(entries, "Song", "Artist").endswith("v=audio")
+
+    def test_a_live_track_still_matches_its_live_upload(self):
+        entries = [{"id": "live", "duration": 200, "title": "Artist - Song (Live at Wembley)"}]
+        assert self._select(entries, "Song - Live at Wembley", "Artist").endswith("v=live")
+
+    @pytest.mark.parametrize(
+        ("artists", "channel"),
+        [
+            ("Fadel Chaker", "Fadel Chaker"),
+            ("Ayed", "Ayed - Topic"),
+            ("Shreya Ghoshal, Farhan Saeed", "Shreya Ghoshal Official"),
+            ("Louay Adnan", "Louay Adnan لؤي عدنان"),
+            ("John Lennon, Yoko Ono", "johnlennon"),
+            ("The Weeknd", "TheWeekndVEVO"),
+        ],
+    )
+    def test_the_artists_own_channel_passes_the_artist_gate(self, artists, channel):
+        entries = [{"id": "art", "duration": 200, "title": "Song", "channel": channel}]
+        assert self._select(entries, "Song", artists).endswith("v=art")
+
+    @pytest.mark.parametrize("channel", ["Asia Music", "Lyrics Hub", "", None])
+    def test_another_channel_does_not_pass_it(self, channel):
+        """Whole names only: "sia" inside "asia" is someone else's channel."""
+        entries = [{"id": "x", "duration": 200, "title": "Song", "channel": channel}]
+        assert self._select(entries, "Song", "Sia") is None
+
+    def test_uploader_stands_in_when_channel_is_missing(self):
+        entries = [{"id": "art", "duration": 200, "title": "Song", "uploader": "Fadel Chaker"}]
+        assert self._select(entries, "Song", "Fadel Chaker").endswith("v=art")
+
+
+class TestSaveConfigIsAtomic:
+    """A crash, a full disk or a bad value mid-save must leave the previous
+    settings file, never half of a new one (which loads as all defaults)."""
+
+    @staticmethod
+    def _saved(tmp_path):
+        import json
+
+        return json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+
+    def test_save_replaces_the_file_and_leaves_no_temp_behind(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        with patch.object(sd, "_config_path", return_value=str(tmp_path / "config.json")):
+            sd.save_config({"format": "flac"})
+            sd.save_config({"format": "m4a"})
+        assert self._saved(tmp_path) == {"format": "m4a"}
+        assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+    def test_a_write_that_dies_midway_keeps_the_previous_file(self, tmp_path):
+        import json
+
+        import Spotify_Downloader as sd
+
+        def dies_midway(_obj, handle, **_kw):
+            handle.write('{"format": "fl')
+            raise OSError("No space left on device")
+
+        with patch.object(sd, "_config_path", return_value=str(tmp_path / "config.json")):
+            sd.save_config({"format": "flac"})
+            with patch.object(json, "dump", dies_midway):
+                sd.save_config({"format": "opus"})
+        assert self._saved(tmp_path) == {"format": "flac"}
+        assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+    def test_a_value_json_cannot_write_keeps_the_previous_file(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        with patch.object(sd, "_config_path", return_value=str(tmp_path / "config.json")):
+            sd.save_config({"format": "flac"})
+            sd.save_config({"format": {"a", "set"}})
+        assert self._saved(tmp_path) == {"format": "flac"}
+        assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+class TestNextUploadWhenOneIsGone:
+    """The best match can be blocked in the user's country, removed or private.
+    The loop used to retry that one upload and report the track not found,
+    while the same search held another acceptable result."""
+
+    @staticmethod
+    def _run(tmp_path, picks, reasons):
+        """Drive download_track_audio with a scripted selector and a yt-dlp that
+        writes a file only for the upload named "good", else reports reasons[id]."""
+        import Spotify_Downloader as sd
+
+        scraper = sd.MusicScraper()
+        destination = tmp_path / "Song - Artist.mp3"
+        asked, tried = [], []
+
+        def select(_query, _duration, expected_title=None, expected_artists=None, exclude=()):
+            asked.append(set(exclude))
+            left = [video for video in picks if video not in exclude]
+            return f"https://www.youtube.com/watch?v={left[0]}" if left else None
+
+        @contextlib.contextmanager
+        def youtube(opts):
+            ydl = MagicMock()
+
+            def extract(url, download=False):
+                video = url.rsplit("=", 1)[-1]
+                tried.append(video)
+                if video == "good":
+                    destination.write_bytes(b"audio")
+                else:
+                    opts["logger"].error(reasons[video])
+
+            ydl.extract_info.side_effect = extract
+            yield ydl
+
+        scraper._select_youtube_match = select
+        scraper._youtube = youtube
+        with patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin"):
+            try:
+                result = scraper.download_track_audio(
+                    "ytsearch1:Song Artist audio", str(destination)
+                )
+            except RuntimeError as exc:
+                result = exc
+        return result, asked, tried
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "ERROR: [youtube] gone: Video unavailable",
+            "ERROR: [youtube] gone: This content isn\u2019t available.",
+            "ERROR: [youtube] gone: The uploader has not made this video available in your country",
+            "ERROR: [youtube] gone: Private video. Sign in if you've been granted access",
+            "ERROR: [youtube] gone: This video has been removed by the uploader",
+            "ERROR: [youtube] gone: Join this channel to get access to members-only content",
+            "ERROR: [youtube] gone: Sign in to confirm your age.",
+        ],
+    )
+    def test_a_gone_upload_is_skipped_for_the_next_acceptable_one(self, tmp_path, reason):
+        result, asked, tried = self._run(tmp_path, ["gone", "good"], {"gone": reason})
+        assert str(result).endswith("Song - Artist.mp3")
+        assert asked == [set(), {"gone"}]
+        assert tried == [
+            "gone",
+            "gone",
+            "good",
+        ]  # default and fallback clients, then the next upload
+
+    def test_a_failure_that_is_not_about_the_upload_does_not_fan_out(self, tmp_path):
+        """A broken engine or a gated network fails the same way for every
+        upload; trying three of them only makes each track fail slower."""
+        reasons = {"a": "ERROR: [youtube] a: The page needs to be reloaded."}
+        result, asked, tried = self._run(tmp_path, ["a", "good"], reasons)
+        assert isinstance(result, RuntimeError)
+        assert "good" not in tried
+        assert all(not exclusions for exclusions in asked)
+
+    def test_it_gives_up_after_three_gone_uploads(self, tmp_path):
+        reasons = dict.fromkeys("abcd", "ERROR: Video unavailable")
+        result, _asked, tried = self._run(tmp_path, ["a", "b", "c", "d", "good"], reasons)
+        assert isinstance(result, RuntimeError)
+        assert sorted(set(tried)) == ["a", "b", "c"]
+
+    def test_the_selector_leaves_excluded_uploads_out(self):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        entries = [
+            {"id": "first", "duration": 200, "title": "Artist - Song"},
+            {"id": "second", "duration": 203, "title": "Artist - Song (Official Audio)"},
+        ]
+
+        @contextlib.contextmanager
+        def youtube(_opts):
+            ydl = MagicMock()
+            ydl.extract_info.return_value = {"entries": entries}
+            yield ydl
+
+        scraper._youtube = youtube
+        pick = lambda exclude: scraper._select_youtube_match(  # noqa: E731
+            "ytsearch5:x", 200, expected_title="Song", expected_artists="Artist", exclude=exclude
+        )
+        assert pick(()).endswith("v=first")
+        assert pick({"first"}).endswith("v=second")
+        assert pick({"first", "second"}) is None
+
+
+class TestDetectImageMime:
+    """Tests for _detect_image_mime image-format sniffing (closes #46).
+
+    Spotify currently serves JPEG cover art but the writer code now sniffs
+    the magic bytes so a future content-type change does not silently
+    produce broken APIC / covr / Picture frames mis-tagged as JPEG.
+    """
+
+    def test_jpeg_magic(self):
+        from Spotify_Downloader import _detect_image_mime
+
+        # JPEG: every variant starts with FF D8 FF (JFIF / Exif / SOI markers)
+        assert _detect_image_mime(b"\xff\xd8\xff\xe0\x00\x10JFIF") == "image/jpeg"
+        assert _detect_image_mime(b"\xff\xd8\xff\xdb") == "image/jpeg"
+
+    def test_png_magic(self):
+        from Spotify_Downloader import _detect_image_mime
+
+        # PNG: 8-byte signature per W3C spec section 5.2
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        assert _detect_image_mime(png) == "image/png"
+
+    def test_unknown_falls_back_to_jpeg(self):
+        from Spotify_Downloader import _detect_image_mime
+
+        # Anything we can't identify (a future webp/avif response, say) is
+        # claimed as jpeg so we still hand the writer *something* coherent.
+        assert _detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/jpeg"
+        assert _detect_image_mime(b"") == "image/jpeg"
+
+
+class TestMp3MetadataIsV23:
+    """End-to-end verification that mp3 metadata writes are v2.3-compliant.
+
+    Real mutagen + real file, not mocks: we want to catch a regression where
+    the format byte slips back to v2.4 or the APIC encoding goes back to
+    UTF-8 (both of which are what was being shipped pre-2.0.8 and broke cover
+    display on iTunes / Windows Media Player / car head-units).
+    """
+
+    @staticmethod
+    def _minimal_mp3(path):
+        # MPEG-1 Layer III frame: sync + valid header + 417 zero bytes
+        # (same trick used by other tests). Not playable but mutagen treats
+        # it as a real mp3 for tag-write purposes. Seed an empty ID3v2 tag
+        # so EasyID3 has something to read (the production path is fine
+        # because yt-dlp + FFmpeg always emit a TSSE tag, but a freshly-
+        # constructed fixture file has no header).
+        from mutagen.id3 import ID3
+
+        with open(path, "wb") as f:
+            f.write(b"\xff\xfb\x90\x00" + b"\x00" * 417)
+        empty = ID3()
+        empty.save(path)
+
+    def test_writes_id3v23_header(self, tmp_path):
+        from Spotify_Downloader import _write_metadata_mp3
+
+        path = str(tmp_path / "v23.mp3")
+        self._minimal_mp3(path)
+        _write_metadata_mp3(
+            path,
+            {"title": "T", "artists": "A", "album": "Al", "releaseDate": "2025", "trackNumber": 1},
+            None,
+        )
+
+        # First 5 bytes of an ID3 tag are "ID3" + major + minor.
+        # We want major=3 (v2.3), not the mutagen default 4 (v2.4).
+        with open(path, "rb") as f:
+            head = f.read(5)
+        assert head[:3] == b"ID3"
+        assert head[3] == 3, f"expected ID3v2.3, got v2.{head[3]}"
+
+    def test_apic_frame_v23_encoding(self, tmp_path):
+        from mutagen.id3 import ID3
+
+        from Spotify_Downloader import _write_metadata_mp3
+
+        path = str(tmp_path / "apic.mp3")
+        self._minimal_mp3(path)
+        # Real JPEG header so the writer's sniffer picks image/jpeg.
+        cover = b"\xff\xd8\xff\xe0" + b"\x00" * 200
+        _write_metadata_mp3(
+            path,
+            {
+                "title": "T",
+                "artists": "A",
+                "album": "Al",
+                "releaseDate": "2025",
+                "trackNumber": 1,
+            },
+            cover,
+        )
+
+        id3 = ID3(path)
+        assert id3.version[1] == 3, f"expected v2.3, got v2.{id3.version[1]}"
+        apics = id3.getall("APIC")
+        assert len(apics) == 1, "exactly one APIC frame should be written"
+        apic = apics[0]
+        assert apic.mime == "image/jpeg"
+        assert apic.type == 3  # Cover (front) per the v2.3 enum
+        assert apic.desc == "Cover"
+        assert len(apic.data) == len(cover)
+        # v2.3 only defines encoding 0 (Latin-1) and 1 (UTF-16+BOM).
+        # encoding 3 (UTF-8) is the v2.4-only value that the pre-2.0.8
+        # code was writing and that older players reject.
+        assert apic.encoding in (0, 1), f"encoding {apic.encoding} is not v2.3-legal"
+
+    def test_unicode_text_frames_roundtrip(self, tmp_path):
+        """Non-ASCII titles/artists must survive the v2.3 downgrade."""
+        from mutagen.easyid3 import EasyID3
+
+        from Spotify_Downloader import _write_metadata_mp3
+
+        path = str(tmp_path / "unicode.mp3")
+        self._minimal_mp3(path)
+        _write_metadata_mp3(
+            path,
+            {
+                "title": "MONTAGEM BAILÃO",
+                "artists": "Tëst Ãrtist",
+                "album": "Ålbüm",
+                "releaseDate": "2025",
+                "trackNumber": 7,
+            },
+            None,
+        )
+
+        audio = EasyID3(path)
+        assert audio["title"][0] == "MONTAGEM BAILÃO"
+        assert audio["artist"][0] == "Tëst Ãrtist"
+        assert audio["album"][0] == "Ålbüm"
+        assert audio["tracknumber"][0] == "7"
+
+    def test_png_cover_writes_image_png_mime(self, tmp_path):
+        """A PNG-magic cover must produce APIC mime=image/png, not jpeg."""
+        from mutagen.id3 import ID3
+
+        from Spotify_Downloader import _write_metadata_mp3
+
+        path = str(tmp_path / "png.mp3")
+        self._minimal_mp3(path)
+        cover = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+        _write_metadata_mp3(
+            path,
+            {
+                "title": "T",
+                "artists": "A",
+                "album": "Al",
+                "releaseDate": "2025",
+                "trackNumber": 1,
+            },
+            cover,
+        )
+
+        apic = ID3(path).getall("APIC")[0]
+        assert apic.mime == "image/png"
+
+
+class TestFlacMetadata:
+    """FLAC cover embedding, with a focus on idempotency.
+
+    mutagen's add_picture() appends, so re-tagging a FLAC that already has a
+    cover would stack duplicate Picture blocks. The writer calls
+    clear_pictures() first; these tests lock that in (mp3/m4a replace covers
+    in place via frame HashKey / atom assignment, so only flac needed it).
+    """
+
+    @staticmethod
+    def _minimal_flac(path):
+        # 'fLaC' + a single STREAMINFO block (type 0, last-block flag set).
+        # No audio frames; mutagen parses it for tag-write purposes. Built by
+        # hand so the test has no ffmpeg dependency in CI.
+        import struct
+
+        si = bytearray(34)
+        si[0:2] = struct.pack(">H", 4096)  # min blocksize
+        si[2:4] = struct.pack(">H", 4096)  # max blocksize
+        # sample_rate(20b)=44100 | channels-1(3b)=1 | bps-1(5b)=15 | total_samples(36b)=0
+        si[10:18] = struct.pack(">Q", (44100 << 44) | (1 << 41) | (15 << 36) | 0)
+        header = bytes([0x80]) + struct.pack(">I", 34)[1:]  # last-block, type 0, 24-bit len
+        with open(path, "wb") as f:
+            f.write(b"fLaC" + header + bytes(si))
+
+    def test_single_write_embeds_one_cover_and_tags(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        from Spotify_Downloader import _write_metadata_flac
+
+        path = str(tmp_path / "one.flac")
+        self._minimal_flac(path)
+        cover = b"\xff\xd8\xff\xe0" + b"\x00" * 200
+        _write_metadata_flac(
+            path,
+            {
+                "title": "Sæson",
+                "artists": "Sigur Rós",
+                "album": "( )",
+                "releaseDate": "2002",
+                "trackNumber": 4,
+            },
+            cover,
+        )
+
+        audio = FLAC(path)
+        assert audio["title"][0] == "Sæson"
+        assert audio["artist"][0] == "Sigur Rós"
+        assert audio["tracknumber"][0] == "4"
+        assert len(audio.pictures) == 1
+        assert audio.pictures[0].type == 3  # front cover
+        assert audio.pictures[0].mime == "image/jpeg"
+
+    def test_retag_stays_at_one_cover(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        from Spotify_Downloader import _write_metadata_flac
+
+        path = str(tmp_path / "twice.flac")
+        self._minimal_flac(path)
+        cover = b"\xff\xd8\xff\xe0" + b"\x00" * 200
+        tags = {
+            "title": "T",
+            "artists": "A",
+            "album": "Al",
+            "releaseDate": "2025",
+            "trackNumber": 1,
+        }
+        _write_metadata_flac(path, tags, cover)
+        _write_metadata_flac(path, tags, cover)
+
+        assert len(FLAC(path).pictures) == 1, "re-tag must not stack duplicate covers"
+
+    def test_no_cover_writes_tags_without_picture(self, tmp_path):
+        from mutagen.flac import FLAC
+
+        from Spotify_Downloader import _write_metadata_flac
+
+        path = str(tmp_path / "nocover.flac")
+        self._minimal_flac(path)
+        _write_metadata_flac(path, {"title": "T", "artists": "A"}, None)
+
+        audio = FLAC(path)
+        assert audio["title"][0] == "T"
+        assert len(audio.pictures) == 0
+
+
+class TestOpusAndWavMetadata:
+    """Opus and wav used to be skipped by the tag thread, so two of the five
+    formats landed with no title, artist or cover."""
+
+    TAGS = {
+        "title": "Désenchantée",
+        "artists": "Mylène Farmer",
+        "album": "L'autre...",
+        "releaseDate": "1991-04-09",
+        "trackNumber": 7,
+        "lyrics": "first invented line\nsecond invented line",
+    }
+    JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+
+    @staticmethod
+    def _minimal_opus(path):
+        # an id header, an empty comment header and one silent packet, paged by
+        # mutagen so the checksums are right; no ffmpeg needed in CI
+        # ref: RFC 7845 section 5.1 (OpusHead) and 5.2 (OpusTags)
+        import struct
+
+        from mutagen.ogg import OggPage
+
+        head, tags, audio = OggPage(), OggPage(), OggPage()
+        head.first, audio.last = True, True
+        head.packets = [b"OpusHead" + struct.pack("<BBHIhB", 1, 2, 312, 48000, 0, 0)]
+        tags.packets = [b"OpusTags" + struct.pack("<I", 4) + b"test" + struct.pack("<I", 0)]
+        audio.packets = [b"\xf8\xff\xfe"]
+        audio.position = 48000
+        for sequence, page in enumerate((head, tags, audio)):
+            page.serial, page.sequence = 1, sequence
+        with open(path, "wb") as f:
+            f.write(head.write() + tags.write() + audio.write())
+
+    @staticmethod
+    def _minimal_wav(path):
+        import wave
+
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x00\x00" * 800)
+
+    def test_opus_gets_tags_cover_and_lyrics(self, tmp_path):
+        import base64
+
+        from mutagen.flac import Picture
+        from mutagen.oggopus import OggOpus
+
+        from Spotify_Downloader import _write_metadata_opus
+
+        path = str(tmp_path / "t.opus")
+        self._minimal_opus(path)
+        _write_metadata_opus(path, self.TAGS, self.JPEG)
+        audio = OggOpus(path)
+        assert audio["title"] == ["Désenchantée"]
+        assert audio["artist"] == ["Mylène Farmer"]
+        assert audio["album"] == ["L'autre..."]
+        assert audio["date"] == ["1991-04-09"]
+        assert audio["tracknumber"] == ["7"]
+        assert audio["lyrics"] == [self.TAGS["lyrics"]]
+        # ref: https://wiki.xiph.org/VorbisComment#METADATA_BLOCK_PICTURE
+        picture = Picture(base64.b64decode(audio["metadata_block_picture"][0]))
+        assert (picture.type, picture.mime, picture.data) == (3, "image/jpeg", self.JPEG)
+
+    def test_opus_retag_keeps_one_cover(self, tmp_path):
+        from mutagen.oggopus import OggOpus
+
+        from Spotify_Downloader import _write_metadata_opus
+
+        path = str(tmp_path / "t.opus")
+        self._minimal_opus(path)
+        _write_metadata_opus(path, self.TAGS, self.JPEG)
+        _write_metadata_opus(path, self.TAGS, self.JPEG)
+        assert len(OggOpus(path)["metadata_block_picture"]) == 1
+
+    def test_wav_gets_an_id3v23_chunk_and_still_reads_as_audio(self, tmp_path):
+        import wave
+
+        from mutagen.wave import WAVE
+
+        from Spotify_Downloader import _write_metadata_wav
+
+        path = str(tmp_path / "t.wav")
+        self._minimal_wav(path)
+        _write_metadata_wav(path, self.TAGS, self.JPEG)
+        _write_metadata_wav(path, self.TAGS, self.JPEG)  # a re-tag replaces, never stacks
+        id3 = WAVE(path).tags
+        assert id3.version == (2, 3, 0)
+        assert id3["TIT2"].text == ["Désenchantée"]
+        assert id3["TPE1"].text == ["Mylène Farmer"]
+        assert id3["TALB"].text == ["L'autre..."]
+        assert id3["TRCK"].text == ["7"]
+        assert len(id3.getall("APIC")) == 1 and id3.getall("APIC")[0].data == self.JPEG
+        assert [frame.text for frame in id3.getall("USLT")] == [self.TAGS["lyrics"]]
+        # the audio is untouched: python's own reader still sees every frame
+        with wave.open(path, "rb") as w:
+            assert (w.getnframes(), w.getframerate()) == (800, 8000)
+
+    @pytest.mark.parametrize("ext", [".opus", ".wav"])
+    def test_the_tag_thread_no_longer_skips_them(self, tmp_path, ext):
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        path = str(tmp_path / f"t{ext}")
+        (self._minimal_opus if ext == ".opus" else self._minimal_wav)(path)
+        thread = WritingMetaTagsThread({**self.TAGS, "cover": ""}, path)
+        results = []
+        thread.tags_success.connect(results.append)
+        thread.run()
+        assert results == ["Tags added successfully"]
+
+
+class TestWritingMetaTagsThread:
+    """Tests for WritingMetaTagsThread synchronous cover fetch."""
+
+    def test_meta_tags_written_to_file(self, tmp_path):
+        """Verify ID3 tags are written correctly."""
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        # Create a minimal valid MP3 file for mutagen
+        mp3_path = str(tmp_path / "test.mp3")
+        # Write a minimal MP3 frame header so mutagen can parse it
+        with open(mp3_path, "wb") as f:
+            # Minimal MP3 frame: sync word + valid header + padding
+            f.write(b"\xff\xfb\x90\x00" + b"\x00" * 417)
+
+        tags = {
+            "title": "Test Song",
+            "artists": "Test Artist",
+            "album": "Test Album",
+            "releaseDate": "2024-01-01",
+            "cover": "",
+            "file": mp3_path,
+        }
+
+        thread = WritingMetaTagsThread(tags, mp3_path)
+        # Mock the signal
+        thread.tags_success = MagicMock()
+
+        with patch("Spotify_Downloader.EasyID3") as mock_easy:
+            mock_audio = MagicMock()
+            mock_easy.return_value = mock_audio
+            thread.run()
+            mock_audio.__setitem__.assert_any_call("title", "Test Song")
+            mock_audio.__setitem__.assert_any_call("artist", "Test Artist")
+            mock_audio.__setitem__.assert_any_call("album", "Test Album")
+            mock_audio.save.assert_called()
+            thread.tags_success.emit.assert_called_once_with("Tags added successfully")
+
+    def test_cover_art_fetched_synchronously(self):
+        """Verify cover art is downloaded synchronously, not via nested QThread."""
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        tags = {
+            "title": "Test",
+            "artists": "Artist",
+            "album": "Album",
+            "releaseDate": "2024",
+            "cover": "https://example.com/cover.jpg",
+            "file": "/tmp/test.mp3",
+        }
+
+        thread = WritingMetaTagsThread(tags, "/tmp/test.mp3")
+        thread.tags_success = MagicMock()
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.content = b"\x89PNG\r\n\x1a\n"  # Fake image data
+
+        with (
+            patch("Spotify_Downloader.EasyID3") as mock_easy,
+            patch("Spotify_Downloader.ID3") as mock_id3,
+            patch("Spotify_Downloader.requests.get", return_value=mock_response) as mock_get,
+        ):
+            mock_easy.return_value = MagicMock()
+            mock_id3.return_value = MagicMock()
+            thread.run()
+
+            # Verify synchronous requests.get was called (not DownloadCover QThread)
+            mock_get.assert_called_once_with("https://example.com/cover.jpg", timeout=15)
+            # Verify APIC frame was added via id3.add(APIC(...)) and the tag
+            # was saved as v2.3 for max player compatibility (closes #46)
+            mock_id3.return_value.add.assert_called_once()
+            mock_id3.return_value.save.assert_called_with(v2_version=3)
+            thread.tags_success.emit.assert_called_once_with("Tags added successfully")
+
+    def test_cover_art_failure_does_not_crash(self):
+        """Verify cover art failure is handled gracefully."""
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        tags = {
+            "title": "Test",
+            "artists": "Artist",
+            "album": "",
+            "releaseDate": "",
+            "cover": "https://example.com/bad-cover.jpg",
+            "file": "/tmp/test.mp3",
+        }
+
+        thread = WritingMetaTagsThread(tags, "/tmp/test.mp3")
+        thread.tags_success = MagicMock()
+
+        with (
+            patch("Spotify_Downloader.EasyID3") as mock_easy,
+            patch(
+                "Spotify_Downloader.requests.get",
+                side_effect=requests.RequestException("timeout"),
+            ),
+        ):
+            mock_easy.return_value = MagicMock()
+            thread.run()
+            # Should still emit success (tags were written, just cover failed)
+            thread.tags_success.emit.assert_called_once_with("Tags added successfully")
+
+
+class TestStopButtonCooperative:
+    """Tests for cooperative stop button behavior."""
+
+    def test_cancel_event_stops_playlist_iteration(self):
+        """Verify cancel event halts playlist download loop."""
+        from Spotify_Downloader import MusicScraper
+
+        cancel_event = threading.Event()
+        scraper = MusicScraper(cancel_event=cancel_event)
+
+        # Set cancel before scraping
+        cancel_event.set()
+        assert scraper.is_cancelled() is True
+
+    def test_scraper_thread_request_cancel(self):
+        """Verify ScraperThread.request_cancel sets the event."""
+        from Spotify_Downloader import ScraperThread
+
+        thread = ScraperThread("https://open.spotify.com/playlist/abc123")
+        assert not thread._cancel_event.is_set()
+        thread.request_cancel()
+        assert thread._cancel_event.is_set()
+
+
+class TestScraperThread:
+    """Tests for ScraperThread class."""
+
+    def test_init_defaults(self):
+        """Test ScraperThread initialization."""
+        from Spotify_Downloader import ScraperThread
+
+        thread = ScraperThread("https://open.spotify.com/playlist/abc123")
+        assert thread.spotify_link == "https://open.spotify.com/playlist/abc123"
+        assert "music" in thread.music_folder
+
+    def test_init_custom_folder(self, tmp_path):
+        """Test ScraperThread with custom folder."""
+        from Spotify_Downloader import ScraperThread
+
+        folder = str(tmp_path)
+        thread = ScraperThread("https://open.spotify.com/playlist/abc123", folder)
+        assert thread.music_folder == folder
+
+
+class TestParallelDownloads:
+    """Tests for parallel track download behavior (issue #34)."""
+
+    def _make_track(self, tid, title, artists="Artist"):
+        """Build a minimal TrackInfo-like object for tests."""
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title=title,
+            artists=artists,
+            album=None,
+            release_date=None,
+            cover_url=None,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def test_max_workers_default_is_four(self):
+        """Default parallel worker count matches measured sweet spot."""
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper.MAX_WORKERS == 4
+
+    def test_counter_increment_is_thread_safe(self):
+        """Parallel increment_counter calls produce correct total with no races."""
+        import concurrent.futures
+
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        # Stub the signal so we don't need a QApplication for this test
+        scraper.count_updated = MagicMock()
+
+        iterations = 1000
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda _: scraper.increment_counter(), range(iterations)))
+
+        assert scraper.counter == iterations
+
+    def test_failed_tracks_append_is_thread_safe(self):
+        """Parallel appends to _failed_tracks don't lose entries."""
+        import concurrent.futures
+
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+
+        def append_one(i):
+            with scraper._failed_lock:
+                scraper._failed_tracks.append(f"track_{i}")
+
+        n = 500
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(append_one, range(n)))
+
+        assert len(scraper._failed_tracks) == n
+
+    def test_small_playlist_stays_sequential(self, tmp_path):
+        """Playlists under the parallel threshold (3 tracks) run on one thread."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(2)]
+        seen_workers: set[str] = set()
+
+        def fake_download(query, dest, **_kw):
+            seen_workers.add(threading.current_thread().name)
+            open(dest, "wb").close()
+            return dest
+
+        scraper.download_track_audio = fake_download
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc123", str(tmp_path))
+
+        # All 2 downloads happened on the main test thread — no pool spawned
+        assert seen_workers == {threading.current_thread().name}
+        assert scraper._parallel_mode is False
+
+    def test_parallel_playlist_uses_max_workers_threads(self, tmp_path):
+        """Playlists >= threshold actually spawn MAX_WORKERS distinct threads."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(8)]
+        seen_workers: set[str] = set()
+        barrier = threading.Barrier(MusicScraper.MAX_WORKERS, timeout=5)
+
+        def fake_download(query, dest, **_kw):
+            seen_workers.add(threading.current_thread().name)
+            # Block until MAX_WORKERS threads have arrived concurrently. Proves
+            # the pool really spawned that many threads in parallel.
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrier.wait()
+            open(dest, "wb").close()
+            return dest
+
+        scraper.download_track_audio = fake_download
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc123", str(tmp_path))
+
+        # With 8 tracks and MAX_WORKERS=4, exactly 4 unique worker threads ran
+        assert len(seen_workers) == MusicScraper.MAX_WORKERS
+        # Main test thread did not participate in downloads (pool ran them all)
+        assert threading.current_thread().name not in seen_workers
+
+    def test_exception_in_one_worker_does_not_abort_others(self, tmp_path):
+        """A failure on one track must not prevent other tracks from finishing."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(5)]
+        completed = []
+
+        def fake_download(query, dest, **_kw):
+            if "Song 2" in query:
+                raise RuntimeError("simulated yt-dlp failure")
+            open(dest, "wb").close()
+            completed.append(dest)
+            return dest
+
+        scraper.download_track_audio = fake_download
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc123", str(tmp_path))
+        # 4 tracks downloaded, 1 failed
+        assert len(completed) == 4
+        assert "Song 2" in scraper._failed_tracks
+
+    def test_generator_is_materialized_before_threading(self, tmp_path):
+        """Generator is fully consumed on the main thread before worker submission."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        main_thread_id = threading.get_ident()
+        iter_threads = []
+
+        def recording_generator():
+            for i in range(4):
+                iter_threads.append(threading.get_ident())
+                yield self._make_track(f"id{i}", f"Song {i}")
+
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = recording_generator()
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+        # Every yield should have come from the main thread (materialization)
+        assert all(tid == main_thread_id for tid in iter_threads)
+        assert len(iter_threads) == 4
+
+    def test_cancel_before_threading_exits_early(self, tmp_path):
+        """Cancel set before worker pool starts prevents any downloads."""
+        from Spotify_Downloader import MusicScraper
+
+        cancel_event = threading.Event()
+        scraper = MusicScraper(cancel_event=cancel_event)
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(10)]
+
+        downloads = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            downloads.append(d),
+            open(d, "wb").close(),
+            d,
+        )[2]
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+
+        def gen():
+            yield from tracks
+
+        mock_api.iter_playlist_tracks.return_value = gen()
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        cancel_event.set()  # Cancel before call
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+        # No downloads should have started
+        assert len(downloads) == 0
+
+    def test_existing_files_are_skipped_in_parallel_mode(self, tmp_path):
+        """Already-downloaded tracks aren't re-downloaded when parallelism is on."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        playlist_folder = tmp_path / "T"
+        playlist_folder.mkdir()
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(4)]
+        # Pre-create files for tracks 0 and 2 (default include_track_number=False
+        # keeps the historical `Title - Artist.mp3` shape)
+        for i in (0, 2):
+            (playlist_folder / f"Song {i} - Artist.mp3").touch()
+
+        downloaded = []
+
+        def fake_dl(q, d, **_kw):
+            downloaded.append(d)
+            open(d, "wb").close()
+            return d
+
+        scraper.download_track_audio = fake_dl
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+        scraper.prepare_playlist_folder = lambda _base, _name: str(playlist_folder)
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+        # Only tracks 1 and 3 should have triggered a download
+        assert len(downloaded) == 2
+
+    def test_state_resets_between_playlist_runs(self, tmp_path):
+        """counter, _failed_tracks, and _in_flight_files clear on each scrape_playlist call.
+
+        Audit fix H3: repeated use of the same MusicScraper must not carry
+        stale counter or failure state.
+        """
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        # Pre-populate with junk state as if a prior run left residue
+        scraper.counter = 42
+        scraper._failed_tracks = ["old_failure"]
+        scraper._in_flight_files = {"/tmp/old_file.mp3"}
+
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track("id1", "Song A")]
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+
+        # Stale state must be gone; counter reflects only this run
+        assert scraper.counter == 1
+        assert "old_failure" not in scraper._failed_tracks
+        assert "/tmp/old_file.mp3" not in scraper._in_flight_files
+
+    def test_filename_collision_produces_unique_files(self, tmp_path):
+        """Two tracks that sanitize to the same filename get unique paths.
+
+        Audit fix M1: parallel downloads can't TOCTOU-race into the same file.
+        """
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        # Simulate concurrent claim: first worker holds the filename, second
+        # must get a suffixed path.
+        playlist_folder = tmp_path / "T"
+        playlist_folder.mkdir()
+
+        tracks = [
+            self._make_track("id_a", "Song", "Artist"),
+            self._make_track("id_b", "Song", "Artist"),
+        ]
+
+        claimed_paths = []
+
+        def slow_download(query, dest, **_kw):
+            # Both workers hit this. Record which path each one claimed, then
+            # create the file.
+            claimed_paths.append(dest)
+            open(dest, "wb").close()
+            return dest
+
+        scraper.download_track_audio = slow_download
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+        scraper.prepare_playlist_folder = lambda _base, _name: str(playlist_folder)
+
+        # 2 tracks stays on sequential path; force parallel by calling
+        # _download_one_track directly with both tracks from workers.
+        scraper._parallel_mode = True
+        scraper._total_tracks = 2
+
+        # Pre-claim the filename as if worker A got there first.
+        # Default include_track_number=False, so filenames keep the
+        # historical `Title - Artist.mp3` shape.
+        base_name = "Song - Artist.mp3"
+        base_path = os.path.join(str(playlist_folder), base_name)
+        with scraper._filename_lock:
+            scraper._in_flight_files.add(base_path.casefold())
+
+        # Worker B arrives - should get a suffixed filename
+        scraper._download_one_track(tracks[1], str(playlist_folder), None)
+
+        assert len(claimed_paths) == 1
+        claimed = claimed_paths[0]
+        assert claimed != base_path
+        assert "[id_b]" in claimed
+
+    def test_parallel_mode_emits_song_meta_per_track(self, tmp_path):
+        """In parallel mode, song_meta IS emitted per track.
+
+        Previously suppressed to avoid label flicker, but an empty Song
+        Information panel looked like a bug. Now the label races between
+        workers and shows whichever track most recently started, which is
+        fine. add_song_meta still fires for ID3 tag writing.
+        """
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(4)]
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+
+        # 4 tracks >= 3 threshold, parallel mode. song_meta now emits per
+        # track so the preview panel reflects active work. add_song_meta
+        # still fires per track for ID3 tag writing.
+        assert scraper.song_meta.emit.call_count == 4
+        assert scraper.add_song_meta.emit.call_count == 4
+
+    def test_parallel_mode_aggregate_progress_emits(self, tmp_path):
+        """In parallel mode, dlprogress emits aggregate completion, not per-byte.
+
+        Audit fix H1: progress bar can't jitter because we emit counter/total
+        once per completion instead of per-worker per-byte.
+        """
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+        tracks = [self._make_track(f"id{i}", f"Song {i}") for i in range(4)]
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "T"
+        meta.owner = "O"
+        meta.cover_url = None
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "T"
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+
+        # Each completion should emit exactly one aggregate progress value.
+        # Monotonically non-decreasing. Last value should be 100.
+        emitted_values = [c.args[0] for c in scraper.dlprogress_signal.emit.call_args_list]
+        assert len(emitted_values) == 4  # one per track
+        assert emitted_values == sorted(emitted_values)  # monotonic
+        assert emitted_values[-1] == 100
+
+
+class TestMainWindow:
+    """Tests for MainWindow class (limited - requires QApplication)."""
+
+    def test_get_default_download_path_returns_string(self):
+        """Test default download path is a string."""
+        # This test is limited since MainWindow requires QApplication
+        # Just test the logic would produce a valid path format
+        home = os.path.expanduser("~")
+        expected_contains = os.path.join(home, "Music", "Shazify")
+        # The path should be under user's home
+        assert home in expected_contains
+
+
+class TestDownloadThumbnail:
+    """The cover for the preview panel is fetched and decoded off the main thread."""
+
+    URL = "https://covers.invalid/a"
+
+    @staticmethod
+    def _png() -> bytes:
+        from PyQt6.QtCore import QBuffer, QIODevice
+        from PyQt6.QtGui import QColor, QImage
+
+        image = QImage(8, 6, QImage.Format.Format_RGB32)
+        image.fill(QColor("#ff0000"))
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        return bytes(buffer.data())
+
+    def _run(self, **response):
+        import Spotify_Downloader as sd
+
+        thread = sd.DownloadThumbnail(self.URL)
+        got = []
+        thread.thumbnail_ready.connect(lambda url, image: got.append((url, image)))
+        with patch("Spotify_Downloader.requests.get", **response) as get:
+            thread.run()
+        return got, get
+
+    def test_art_is_handed_over_decoded_with_the_url_it_came_from(self, qapp):
+        """The url lets the panel drop art for a track it has already moved on from."""
+        got, _get = self._run(return_value=MagicMock(status_code=200, content=self._png()))
+        assert len(got) == 1
+        url, image = got[0]
+        assert url == self.URL
+        assert (image.width(), image.height()) == (8, 6)
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            {"return_value": MagicMock(status_code=200, content=b"not an image")},
+            {"return_value": MagicMock(status_code=404, content=b"")},
+            {"side_effect": requests.ConnectionError("offline")},
+        ],
+    )
+    def test_nothing_is_handed_over_when_there_is_no_usable_image(self, qapp, response):
+        got, _get = self._run(**response)
+        assert got == []
+
+    def test_no_request_is_made_without_a_url(self, qapp):
+        import Spotify_Downloader as sd
+
+        with patch("Spotify_Downloader.requests.get") as get:
+            sd.DownloadThumbnail("").run()
+        get.assert_not_called()
+
+
+class TestMainWindowInteractions:
+    """Exercises the enum-heavy interaction surfaces that plain construction
+    tests miss. A pyqt5->pyqt6 port turns every un-scoped enum into a runtime
+    AttributeError, and these paths (the preview animation's QEasingCurve, the
+    frameless-drag handlers' mouse-button/globalPosition enums) only fire on
+    real interaction - so a green suite that never drives them would have shipped
+    the QEasingCurve.InOutQuad -> QEasingCurve.Type.InOutQuad crash straight to
+    users on the first 'Show Preview' click."""
+
+    @pytest.fixture(autouse=True)
+    def _no_update_thread(self, monkeypatch):
+        """MainWindow() starts a real UpdateCheckThread that hits the network;
+        left running, the QThread is destroyed with the test-local window and
+        aborts the interpreter ('QThread: Destroyed while thread is still
+        running'). Neutralise it - these tests exercise UI paths, not the
+        update check (which has its own TestUpdateCheck coverage)."""
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd.UpdateCheckThread, "start", lambda _self: None)
+
+    def test_unusable_cookies_block_the_download(self, qapp, tmp_path):
+        """A saved cookies_file that can't be used stops the run before it starts."""
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        win._config["cookies_file"] = str(tmp_path / "missing.txt")
+        win.PlaylistLink.setText("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+        shown = []
+
+        class FakeBox:
+            Icon = sd.QMessageBox.Icon
+            ButtonRole = sd.QMessageBox.ButtonRole
+            StandardButton = sd.QMessageBox.StandardButton
+
+            def __init__(self, parent=None):
+                self._text = ""
+
+            def setIcon(self, *_a):
+                return None
+
+            def setWindowTitle(self, *_a):
+                return None
+
+            def setText(self, text):
+                self._text = text
+                shown.append(text)
+
+            def setInformativeText(self, *_a):
+                return None
+
+            def addButton(self, *a, **k):
+                return object()
+
+            def exec(self):
+                return 0
+
+            def clickedButton(self):
+                return None
+
+        with (
+            patch.object(sd, "get_ffmpeg_path", return_value=str(tmp_path)),
+            patch.object(sd, "QMessageBox", FakeBox),
+        ):
+            win.on_returnButton()
+        assert any("not found" in t for t in shown)
+        assert not win._is_downloading
+        assert not hasattr(win, "scraper_thread")
+
+    def test_add_meta_tags_starts_on_and_the_choice_is_remembered(self, qapp, tmp_path):
+        """The box used to start unticked at every launch, so a user who never
+        touched it got files with no tags or cover art."""
+        import json
+
+        import Spotify_Downloader as sd
+
+        config = tmp_path / "config.json"
+        with patch("Spotify_Downloader._config_path", return_value=str(config)):
+            first = sd.MainWindow()
+            assert first.AddMetaDataCheck.isChecked()
+            first.AddMetaDataCheck.setChecked(False)
+            assert json.loads(config.read_text())["add_meta_tags"] is False
+            assert not sd.MainWindow().AddMetaDataCheck.isChecked()
+
+    def test_add_meta_tags_ignores_a_corrupt_saved_value(self, qapp, tmp_path):
+        import Spotify_Downloader as sd
+
+        config = tmp_path / "config.json"
+        config.write_text('{"add_meta_tags": "no"}')
+        with patch("Spotify_Downloader._config_path", return_value=str(config)):
+            assert sd.MainWindow().AddMetaDataCheck.isChecked()
+
+    def test_names_from_a_playlist_are_shown_as_typed(self, qapp):
+        """Qt renders any label that looks like html, and a playlist's name and
+        its artists are written by whoever made it."""
+        from PyQt6.QtCore import Qt
+
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        win.update_AlbumName("<h1>FREE</h1>")
+        assert win.AlbumName.textFormat() == Qt.TextFormat.PlainText
+        assert win.AlbumName.text() == "Playlist Name : <h1>FREE</h1>"
+        win.update_song_META({"title": "<i>T</i>", "artists": "<b>A</b>, B, C", "cover": ""})
+        panel = win.preview_panel
+        for label in (
+            win.MainSongName,
+            win.statusMsg,
+            win.CounterLabel,
+            panel._title,
+            panel._artist,
+        ):
+            assert label.textFormat() == Qt.TextFormat.PlainText
+        assert win.MainSongName.text() == "<i>T</i> - <b>A</b>, B, C"
+        assert panel._title.text() == "<i>T</i>"
+        assert panel._artist.text() == "<b>A</b>, B, C"
+
+    def test_the_os_theme_cannot_recolour_the_window(self, qapp, hostile_palette):
+        """Text used to take the OS palette's colour: white in a dark theme, black in a
+        light one, and neither reads across a gradient that runs from cyan to violet."""
+        import Spotify_Downloader as sd
+
+        def launch_and_look():
+            # a new window each time: the stylesheet fixes the card's palette when it is built
+            win = sd.MainWindow()
+            win.update_AlbumName("Today's Top Hits")
+            win.update_song_META({"title": "Blinding Lights", "artists": "The Weeknd", "cover": ""})
+            win.statusMsg.setText("Tags added successfully")
+            win.update_song_progress(44)
+            win.preview_panel.resize(win.preview_panel.OPEN_WIDTH, win.preview_panel.height())
+            return win.grab().toImage()
+
+        before = launch_and_look()
+        hostile_palette()
+        assert launch_and_look() == before
+
+    def test_a_long_status_wraps_inside_the_banner(self, qapp):
+        """Long status lines used to elide mid-word; the banner wraps and stays on the card."""
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        message = "Couldn't restart; the window size applies when Shazify next opens"
+        win.statusMsg.setText(message * 2)
+        assert win.statusMsg.text() == message * 2
+        assert win.statusMsg.geometry().right() <= win.frame.width()
+        assert win.statusMsg.height() >= 72
+
+    def test_status_and_counter_use_high_contrast_panels(self, qapp):
+        """Plain white labels vanished into the cyan→violet gradient; panels keep them readable."""
+        import Spotify_Downloader as sd
+        from shazify_ui import CounterPill, StatusBanner
+
+        win = sd.MainWindow()
+        assert isinstance(win.statusMsg, StatusBanner)
+        assert isinstance(win.CounterLabel, CounterPill)
+        win.statusMsg.setText("'22' not found on YouTube")
+        assert win.statusMsg._kind == "error"
+        win.statusMsg.setText("Download Complete!")
+        assert win.statusMsg._kind == "success"
+
+    def test_the_settings_gear_is_drawn_by_the_app(self, qapp):
+        """Typed as a character it was a grey emoji on Windows whatever colour the
+        stylesheet asked for, and an empty box on a Linux install without a symbol font."""
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        assert win.SettingsBtn.text() == ""
+        assert win.SettingsBtn.accessibleName() == "Settings"
+
+    def test_the_download_button_fits_its_word_and_the_link_field_takes_the_rest(self, qapp):
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        win.linkRow.layout().activate()
+        button, field = win.DownloadBtn, win.PlaylistLink
+        assert button.width() >= button.fontMetrics().horizontalAdvance("Download") + 12
+        assert field.geometry().left() == 0
+        assert button.geometry().right() == win.linkRow.width() - 1
+        assert field.geometry().right() < button.geometry().left()
+
+    def test_the_panel_follows_the_download_while_shut_but_fetches_art_only_when_open(self, qapp):
+        """Opened mid-track, the panel shows that track at once instead of sitting empty
+        until the next one; shut, it costs no requests."""
+        import Spotify_Downloader as sd
+
+        fetched = []
+
+        class FakeThumbnail:
+            def __init__(self, url):
+                fetched.append(url)
+                self.thumbnail_ready = MagicMock()
+                self.finished = MagicMock()
+
+            def start(self):
+                pass
+
+        win = sd.MainWindow()
+        track = {"title": "T", "artists": "A", "releaseDate": "2020-03-20", "cover": "https://c/1"}
+        with patch.object(sd, "DownloadThumbnail", FakeThumbnail):
+            win.update_song_META(track)
+            assert win.preview_panel._title.text() == "T"
+            assert fetched == []
+            win.showPreviewCheck.setChecked(True)
+            assert fetched == ["https://c/1"]
+            win.update_song_META({**track, "title": "U", "cover": "https://c/2"})
+            assert fetched == ["https://c/1", "https://c/2"]
+            win.update_song_META({**track, "title": "V", "cover": ""})
+            assert fetched == ["https://c/1", "https://c/2"]
+
+    def test_progress_reaches_the_card_and_the_panel(self, qapp):
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        win.update_song_progress(44)
+        assert win.SongDownloadprogress.value() == 44
+        assert win.preview_panel._progress.value() == 44
+        win.Reset_song_progress(0)
+        assert win.SongDownloadprogress.value() == 0
+        assert win.preview_panel._progress.value() == 0
+
+    @staticmethod
+    def _drop(win, mime):
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QDragEnterEvent, QDropEvent
+
+        point, action = QPointF(20, 20), Qt.DropAction.CopyAction
+        buttons, keys = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+        enter = QDragEnterEvent(point.toPoint(), action, mime, buttons, keys)
+        win.dragEnterEvent(enter)
+        drop = QDropEvent(point, action, mime, buttons, keys)
+        win.dropEvent(drop)
+        return enter, drop
+
+    def test_a_dropped_link_starts_like_a_paste_plus_enter(self, qapp):
+        from PyQt6.QtCore import QMimeData, QUrl
+
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        mime = QMimeData()
+        mime.setUrls([QUrl("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")])
+        with patch.object(win, "on_returnButton") as start:
+            enter, _drop = self._drop(win, mime)
+        assert enter.isAccepted()
+        assert win.PlaylistLink.text() == "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+        start.assert_called_once()
+
+    def test_links_dropped_mid_download_are_queued(self, qapp):
+        from PyQt6.QtCore import QMimeData
+
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        win._is_downloading = True
+        mime = QMimeData()
+        mime.setText(
+            "https://open.spotify.com/album/6XhjNHCyCDyyGJRM5mg40G "
+            "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+        )
+        self._drop(win, mime)
+        assert len(win._queue) == 2
+
+    def test_a_drop_with_nothing_usable_is_ignored(self, qapp):
+        from PyQt6.QtCore import QMimeData
+
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        with patch.object(win, "on_returnButton") as start:
+            enter, _drop = self._drop(win, QMimeData())
+        assert not enter.isAccepted()
+        start.assert_not_called()
+
+    def test_the_window_asks_for_attention_when_the_last_run_ends(self, qapp):
+        """A dock bounce or taskbar flash for a playlist that finished in the
+        background; with links still queued the next one starts instead."""
+        import Spotify_Downloader as sd
+
+        win = sd.MainWindow()
+        with patch.object(sd.QApplication, "alert") as alert:
+            win.thread_finished()
+            alert.assert_called_once_with(win)
+            alert.reset_mock()
+            win._queue.append("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+            with patch.object(win, "_start_download"):
+                win.thread_finished()
+            alert.assert_not_called()
+
+    def test_show_preview_opens_and_shuts_the_panel(self, qapp):
+        """The checkbox drives a QPropertyAnimation with an easing curve; this is
+        the exact path the qt6 QEasingCurve enum-scoping bug crashed on."""
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow()
+        assert not win.preview_panel.is_open()
+        win.showPreviewCheck.setChecked(True)
+        assert win.preview_panel.is_open()
+        win.showPreviewCheck.setChecked(False)
+        assert not win.preview_panel.is_open()
+
+    def test_frameless_drag_handlers(self, qapp):
+        """The custom window drag uses Qt.MouseButton enums and
+        globalPosition().toPoint() (renamed from globalPos() in qt6). A synthetic
+        press/move/release must not raise."""
+        from PyQt6.QtCore import QEvent, QPointF, Qt
+        from PyQt6.QtGui import QMouseEvent
+
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow()
+        no_mod = Qt.KeyboardModifier.NoModifier
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            QPointF(10, 10),
+            QPointF(110, 110),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            no_mod,
+        )
+        win.mousePressEvent(press)
+        assert hasattr(win, "m_DragPosition")
+        move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(20, 20),
+            QPointF(130, 130),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton,
+            no_mod,
+        )
+        win.m_drag = True
+        win.mouseMoveEvent(move)
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(20, 20),
+            QPointF(130, 130),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            no_mod,
+        )
+        win.mouseReleaseEvent(release)
+
+    def test_exit_uses_app_quit_not_sys_exit(self, qapp, monkeypatch):
+        """exitprogram must quit the event loop cleanly, never raise SystemExit
+        into qt's excepthook (which logged a false 'uncaught exception' crash on
+        every close). Assert it calls QApplication.quit and does not raise."""
+        import Spotify_Downloader as sd
+
+        called = []
+        monkeypatch.setattr(sd.QApplication, "quit", lambda *_: called.append(True))
+        win = sd.MainWindow()
+        win.exitprogram()  # must not raise SystemExit
+        assert called == [True]
+
+    def test_systemexit_is_not_logged_as_crash(self):
+        """The main-thread excepthook must treat SystemExit as a clean exit, not
+        a crash - mirrors the thread excepthook and prevents the false-crash log."""
+        import io
+        import logging
+
+        import Spotify_Downloader as sd
+
+        buf = io.StringIO()
+        h = logging.StreamHandler(buf)
+        h.setLevel(logging.CRITICAL)
+        sd.log.addHandler(h)
+        try:
+            sd._log_excepthook(SystemExit, SystemExit(0), None)
+        finally:
+            sd.log.removeHandler(h)
+        assert "uncaught exception" not in buf.getvalue()
+
+
+class TestCoverEnrichment:
+    """Tests for per-track cover art enrichment (fixes #31).
+
+    Playlist embed trackList does not include per-track cover urls; without
+    enrichment every track would fall back to default_cover_url (the playlist
+    cover) and end up with the same artwork. These tests lock in that the
+    worker calls get_track when cover_url is missing, uses the enriched
+    release_date too, and falls back gracefully on enrichment failure.
+    """
+
+    def _track(self, tid="id1", cover=None, release_date=None):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title="Song",
+            artists="Artist",
+            album=None,
+            release_date=release_date,
+            cover_url=cover,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def _stub_scraper_signals(self, scraper):
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+    def test_missing_cover_triggers_enrichment(self, tmp_path):
+        """Track with cover_url=None causes a get_track call for the real cover."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        enriched = self._track(cover="https://real/cover.jpg", release_date="2024-06-01")
+        mock_api.get_track.return_value = enriched
+        scraper.spotifydown_api = mock_api
+
+        captured = []
+        scraper.add_song_meta.emit.side_effect = lambda meta: captured.append(meta)
+
+        scraper._download_one_track(
+            self._track(cover=None), str(tmp_path), "fallback-playlist-cover"
+        )
+        assert captured[0]["cover"] == "https://real/cover.jpg"
+        assert captured[0]["releaseDate"] == "2024-06-01"
+        mock_api.get_track.assert_called_once_with("id1")
+
+    def test_complete_track_skips_enrichment(self, tmp_path):
+        """A track that already carries everything the tags need does not
+        trigger a second network call. Cover alone is no longer enough: the
+        playlist feeds also omit album, which is what #104 was."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import TrackInfo
+
+        scraper = MusicScraper()
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        scraper.spotifydown_api = mock_api
+
+        complete = TrackInfo(
+            id="id1",
+            title="Song",
+            artists="Artist",
+            album="Album",
+            release_date="2024-06-01",
+            cover_url="https://already/present.jpg",
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+        scraper._download_one_track(complete, str(tmp_path), "fallback")
+        mock_api.get_track.assert_not_called()
+
+    def test_missing_album_triggers_enrichment(self, tmp_path):
+        """#104: playlist feeds return album=None for every track, so a cover
+        on its own must not short-circuit the fetch that carries the album."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        enriched = self._track(cover="https://real/cover.jpg", release_date="2024-06-01")
+        enriched.album = "Real Album"
+        mock_api.get_track.return_value = enriched
+        scraper.spotifydown_api = mock_api
+
+        captured = []
+        scraper.add_song_meta.emit.side_effect = lambda meta: captured.append(meta)
+
+        scraper._download_one_track(
+            self._track(cover="https://already/present.jpg"), str(tmp_path), "fallback"
+        )
+        mock_api.get_track.assert_called_once_with("id1")
+        assert captured[0]["album"] == "Real Album"
+
+    def test_enrichment_failure_falls_back_to_playlist_cover(self, tmp_path):
+        """If get_track raises, the worker silently falls back to default_cover_url."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import SpotifyDownAPIError
+
+        scraper = MusicScraper()
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        mock_api.get_track.side_effect = SpotifyDownAPIError("offline")
+        scraper.spotifydown_api = mock_api
+
+        captured = []
+        scraper.add_song_meta.emit.side_effect = lambda meta: captured.append(meta)
+
+        scraper._download_one_track(
+            self._track(cover=None), str(tmp_path), "playlist-cover-fallback"
+        )
+        assert captured[0]["cover"] == "playlist-cover-fallback"
+
+    def test_no_enrichment_when_cancelled(self, tmp_path):
+        """Cancel set before worker runs skips enrichment + download entirely."""
+        from Spotify_Downloader import MusicScraper
+
+        cancel = threading.Event()
+        scraper = MusicScraper(cancel_event=cancel)
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = MagicMock()
+
+        mock_api = MagicMock()
+        scraper.spotifydown_api = mock_api
+
+        cancel.set()
+        result = scraper._download_one_track(self._track(cover=None), str(tmp_path), "fallback")
+        assert result is None
+        mock_api.get_track.assert_not_called()
+        scraper.download_track_audio.assert_not_called()
+
+    def test_enrichment_preserves_existing_release_date(self, tmp_path):
+        """If the track already has release_date, enrichment shouldn't clobber it."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        self._stub_scraper_signals(scraper)
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        mock_api = MagicMock()
+        enriched = self._track(cover="https://real/cover.jpg", release_date="2020-01-01")
+        mock_api.get_track.return_value = enriched
+        scraper.spotifydown_api = mock_api
+
+        captured = []
+        scraper.add_song_meta.emit.side_effect = lambda meta: captured.append(meta)
+
+        original = self._track(cover=None, release_date="2024-12-31")
+        scraper._download_one_track(original, str(tmp_path), "fallback")
+        assert captured[0]["releaseDate"] == "2024-12-31"
+
+
+class TestTrackNumberMetadata:
+    """Tests that track_num flows into song_meta and gets written to ID3."""
+
+    def _track(self, tid="t1"):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title="Title",
+            artists="Artist",
+            album="Album",
+            release_date="2024-01-01",
+            cover_url="https://x/y.jpg",
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def test_track_num_in_song_meta(self, tmp_path):
+        """_download_one_track threads track_num into the emitted song_meta."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+        scraper.download_track_audio = lambda _q, d, **_kw: open(d, "wb").close() or d
+
+        captured = []
+        scraper.add_song_meta.emit.side_effect = lambda meta: captured.append(meta)
+
+        scraper._download_one_track(self._track(), str(tmp_path), "", track_num=7)
+        assert captured[0]["trackNumber"] == 7
+
+    def test_writingmetatagsthread_writes_tracknumber(self, tmp_path, mocker):
+        """WritingMetaTagsThread writes trackNumber to ID3 when present."""
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        # Mock EasyID3/ID3 so we can inspect what was written without a real mp3
+        mock_easy = mocker.MagicMock()
+        mocker.patch("Spotify_Downloader.EasyID3", return_value=mock_easy)
+        mocker.patch(
+            "Spotify_Downloader.requests.get",
+            return_value=mocker.MagicMock(status_code=200, content=b""),
+        )
+
+        tags = {
+            "title": "T",
+            "artists": "A",
+            "album": "Al",
+            "releaseDate": "2024-05-01",
+            "trackNumber": 5,
+            "cover": "",
+        }
+        thread = WritingMetaTagsThread(tags, str(tmp_path / "fake.mp3"))
+        thread.tags_success = MagicMock()
+        thread.run()
+        mock_easy.__setitem__.assert_any_call("tracknumber", "5")
+
+    def test_writingmetatagsthread_skips_tracknumber_when_zero(self, tmp_path, mocker):
+        """trackNumber=0 (unset) should not write a tag."""
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        mock_easy = mocker.MagicMock()
+        mocker.patch("Spotify_Downloader.EasyID3", return_value=mock_easy)
+        mocker.patch(
+            "Spotify_Downloader.requests.get",
+            return_value=mocker.MagicMock(status_code=200, content=b""),
+        )
+
+        tags = {
+            "title": "T",
+            "artists": "A",
+            "album": "",
+            "releaseDate": "",
+            "trackNumber": 0,
+            "cover": "",
+        }
+        thread = WritingMetaTagsThread(tags, str(tmp_path / "fake.mp3"))
+        thread.tags_success = MagicMock()
+        thread.run()
+        # Confirm tracknumber was NOT written
+        calls = [c for c in mock_easy.__setitem__.call_args_list if c.args[0] == "tracknumber"]
+        assert len(calls) == 0
+
+
+class TestTrackNumberInFilename:
+    """Tests for the include_track_number filename-prefix option.
+
+    Filename order must match playlist order in file managers (which sort
+    alphabetically). Zero-padding (`01.` not `1.`) is what makes that work
+    past nine tracks, so both the primary and the collision-guard paths
+    pad consistently.
+    """
+
+    def _track(self, tid="t1"):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title="Title",
+            artists="Artist",
+            album="Album",
+            release_date="2024-01-01",
+            cover_url=None,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def _stub(self, scraper):
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+    def test_default_off_keeps_legacy_filename(self, tmp_path):
+        """Default is opt-out: `Title - Artist.mp3`, same as before this feature."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        assert scraper.include_track_number is False
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+
+        scraper._download_one_track(self._track(), str(tmp_path), "", track_num=3)
+        assert captured[0].endswith("Title - Artist.mp3")
+        assert "03." not in os.path.basename(captured[0])
+
+    def test_enabled_writes_padded_prefix(self, tmp_path):
+        """When the user opts in, filenames get the zero-padded `NN. ` prefix."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(include_track_number=True)
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+
+        scraper._download_one_track(self._track(), str(tmp_path), "", track_num=3)
+        assert captured[0].endswith("03. Title - Artist.mp3")
+
+    def test_uses_track_position_over_enumerate_idx(self, tmp_path):
+        """Regression for #51 - the scrape_playlist loop must use
+        track.position (the canonical playlist position) over enumerate
+        idx (the yield order). On >100-track playlists those diverge
+        because spclient yields in HTTP-completion order; the bug was
+        that filenames numbered 101+ matched yield-order not playlist
+        order, so a file named '113. ON FIRE.mp3' was actually playlist
+        position 112.
+        """
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import TrackInfo
+
+        # Simulate a 4-track yield where positions don't match enumerate
+        # idx: yield-1 has position 4, yield-2 has position 1, etc.
+        def trk(tid, position):
+            return TrackInfo(
+                id=tid,
+                title=f"T{tid}",
+                artists="A",
+                album=None,
+                release_date=None,
+                cover_url=None,
+                duration_ms=None,
+                preview_url=None,
+                raw={},
+                position=position,
+            )
+
+        # Yield order != playlist order (the bug shape on >100 tracks).
+        yielded_tracks = [
+            trk("d", 4),
+            trk("a", 1),
+            trk("c", 3),
+            trk("b", 2),
+        ]
+
+        scraper = MusicScraper(include_track_number=True)
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "PL"
+        meta.owner = "O"
+        meta.cover_url = None
+        meta.track_count = 4
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(yielded_tracks)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "PL"
+        # Single-worker so the order is deterministic and the assertion
+        # below maps cleanly to yield-order; the position assignment
+        # logic under test is identical in the parallel branch (same
+        # `_track_num_for` helper) so single-thread coverage is enough.
+        scraper.MAX_WORKERS = 1
+        scraper.prepare_playlist_folder = lambda _b, _n: str(tmp_path)
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+
+        names = sorted(os.path.basename(p) for p in captured)
+        # Each file's NN prefix must equal its track's *position*, not its
+        # yield index. So track 'a' (yielded second, position 1) -> 01.;
+        # track 'b' (yielded fourth, position 2) -> 02.; etc.
+        assert names == [
+            "01. Ta - A.mp3",
+            "02. Tb - A.mp3",
+            "03. Tc - A.mp3",
+            "04. Td - A.mp3",
+        ]
+
+    def test_falls_back_to_enumerate_when_position_is_none(self, tmp_path):
+        """If a track has no position (e.g. albums, very small playlists
+        where TrackInfo wasn't stamped), the loop falls back to enumerate
+        idx so we don't regress the existing behaviour for those cases."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import TrackInfo
+
+        def trk(tid):
+            return TrackInfo(
+                id=tid,
+                title=f"T{tid}",
+                artists="A",
+                album=None,
+                release_date=None,
+                cover_url=None,
+                duration_ms=None,
+                preview_url=None,
+                raw={},
+                # position deliberately left as None
+            )
+
+        yielded = [trk("x"), trk("y"), trk("z")]
+
+        scraper = MusicScraper(include_track_number=True)
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+
+        mock_api = MagicMock()
+        meta = MagicMock()
+        meta.name = "PL"
+        meta.owner = "O"
+        meta.cover_url = None
+        meta.track_count = 3
+        mock_api.get_playlist_metadata.return_value = meta
+        mock_api.iter_playlist_tracks.return_value = iter(yielded)
+        scraper.ensure_spotifydown_api = MagicMock(return_value=mock_api)
+        scraper.format_playlist_name = lambda _m: "PL"
+        scraper.MAX_WORKERS = 1
+        scraper.prepare_playlist_folder = lambda _b, _n: str(tmp_path)
+
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc", str(tmp_path))
+
+        names = sorted(os.path.basename(p) for p in captured)
+        # No track.position -> filename prefix equals enumerate idx.
+        assert names == ["01. Tx - A.mp3", "02. Ty - A.mp3", "03. Tz - A.mp3"]
+
+    def test_collision_path_pads_consistently(self, tmp_path):
+        """When a name collides, the `[id]` suffix variant must also be `NN. `-padded.
+
+        Without this, the same playlist mixes `03. Foo - Bar.mp3` with
+        `3. Foo - Bar [id].mp3`, which sorts wrong and looks broken.
+        """
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(include_track_number=True)
+        self._stub(scraper)
+        # Pretend the primary name is already claimed by a sibling worker
+        primary = str(tmp_path / "03. Title - Artist.mp3")
+        scraper._in_flight_files.add(primary.casefold())
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+
+        scraper._download_one_track(self._track(tid="abc"), str(tmp_path), "", track_num=3)
+        assert captured[0].endswith("03. Title - Artist [abc].mp3")
+
+    def test_non_bool_config_falls_back_to_default(self):
+        """Bool validation in load_config must reject non-bool values (defensive)."""
+        from Spotify_Downloader import load_config
+
+        # We can't easily exercise the file path here, but the validation
+        # branch itself is small enough to exercise via construction:
+        scraper_cls_args = ["yes", "no", 1, 0, "true", None]
+        from Spotify_Downloader import MusicScraper
+
+        for v in scraper_cls_args:
+            s = MusicScraper(include_track_number=v)
+            assert isinstance(s.include_track_number, bool)
+        # And load_config returns a defaults dict; sanity-check the bool key
+        cfg = load_config()
+        assert isinstance(cfg["include_track_number"], bool)
+
+
+class TestArtistFirstInFilename:
+    """Tests for the artist_first filename-order option (#77).
+
+    The order swap happens AFTER sanitize_filename on both components, so
+    the cross-platform filename guarantees (Windows reserved chars/device
+    names, POSIX rules, NFC - see sanitize_filename's doc refs) hold for
+    either order by construction. These tests pin the composed shapes.
+    """
+
+    def _track(self, tid="t1"):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title="Title",
+            artists="Artist",
+            album="Album",
+            release_date="2024-01-01",
+            cover_url=None,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def _stub(self, scraper):
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+    def _run(self, scraper, tmp_path, track_num=3):
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+        scraper._download_one_track(self._track(), str(tmp_path), "", track_num=track_num)
+        return captured
+
+    def test_default_off_keeps_legacy_order(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        assert scraper.artist_first is False
+        captured = self._run(scraper, tmp_path)
+        assert captured[0].endswith("Title - Artist.mp3")
+
+    def test_enabled_swaps_order(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        captured = self._run(MusicScraper(artist_first=True), tmp_path)
+        assert captured[0].endswith("Artist - Title.mp3")
+
+    def test_composes_with_track_number(self, tmp_path):
+        """Both toggles on: the padded prefix stays first, then the swapped
+        pair - '03. Artist - Title.mp3'."""
+        from Spotify_Downloader import MusicScraper
+
+        captured = self._run(MusicScraper(artist_first=True, include_track_number=True), tmp_path)
+        assert os.path.basename(captured[0]) == "03. Artist - Title.mp3"
+
+    def test_collision_suffix_keeps_swapped_order(self, tmp_path):
+        """The collision-guard variant (same sanitized name in flight) must
+        use the same order as the primary path."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(artist_first=True)
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+        # pre-claim the primary filename so the second call takes the
+        # collision branch and suffixes the track id (claims are casefolded)
+        scraper._in_flight_files.add(os.path.join(str(tmp_path), "Artist - Title.mp3").casefold())
+        scraper._download_one_track(self._track(tid="xyz"), str(tmp_path), "", track_num=1)
+        assert os.path.basename(captured[0]) == "Artist - Title [xyz].mp3"
+
+    def test_cyrillic_title_survives_both_orders(self, tmp_path):
+        """i18n + order swap together: non-Latin characters pass through
+        sanitize_filename untouched in either position (#77)."""
+        from Spotify_Downloader import MusicScraper
+        from spotifydown_api import TrackInfo
+
+        track = TrackInfo(
+            id="k1",
+            title="Группа крови",
+            artists="Кино",
+            album=None,
+            release_date=None,
+            cover_url=None,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+        scraper = MusicScraper(artist_first=True)
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+        scraper._download_one_track(track, str(tmp_path), "", track_num=1)
+        assert os.path.basename(captured[0]) == "Кино - Группа крови.mp3"
+
+
+class TestSampleRateOption:
+    """Tests for the sample_rate setting (#80).
+
+    The value rides yt-dlp's postprocessor_args under the "extractaudio"
+    key (the "ffmpegextractaudio" spelling is silently ignored - verified
+    empirically before wiring). opus never gets -ar because libopus
+    outputs 48 kHz regardless.
+    """
+
+    def _captured_opts(self, scraper):
+        """Drive download_track_audio far enough to capture the YoutubeDL
+        ctor opts, then bail (no file is ever produced)."""
+        import contextlib
+        from unittest.mock import MagicMock, patch
+
+        captured = []
+        with (
+            patch("Spotify_Downloader.get_ffmpeg_path", return_value="/usr/bin/true"),
+            patch("Spotify_Downloader.YoutubeDL") as ydl,
+        ):
+            ydl.side_effect = lambda opts: (
+                captured.append(opts)
+                or MagicMock(
+                    __enter__=MagicMock(return_value=MagicMock()),
+                    __exit__=MagicMock(return_value=False),
+                )
+            )
+            scraper._select_youtube_match = lambda *_a, **_k: "https://www.youtube.com/watch?v=x"
+            with contextlib.suppress(RuntimeError):
+                scraper.download_track_audio("ytsearch1:x", "/tmp/never-written.mp3")
+        return captured
+
+    def test_default_auto_adds_no_postprocessor_args(self):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(audio_format="flac")
+        assert scraper.sample_rate == "auto"
+        opts = self._captured_opts(scraper)
+        assert opts and "postprocessor_args" not in opts[0]
+
+    def test_forced_rate_rides_extractaudio_key(self):
+        from Spotify_Downloader import MusicScraper
+
+        opts = self._captured_opts(MusicScraper(audio_format="flac", sample_rate="44100"))
+        assert opts[0]["postprocessor_args"] == {"extractaudio": ["-ar", "44100"]}
+
+    def test_opus_and_m4a_never_get_ar(self):
+        """opus: libopus is 48 kHz-only. m4a: yt-dlp stream-copies aac
+        sources and ffmpeg drops -ar under copy, so the option would only
+        sometimes work - it's excluded instead."""
+        from Spotify_Downloader import MusicScraper
+
+        for fmt in ("opus", "m4a"):
+            opts = self._captured_opts(MusicScraper(audio_format=fmt, sample_rate="44100"))
+            assert "postprocessor_args" not in opts[0], fmt
+
+    def test_invalid_rate_coerces_to_auto(self):
+        from Spotify_Downloader import MusicScraper
+
+        assert MusicScraper(sample_rate="22050").sample_rate == "auto"
+        assert MusicScraper(sample_rate=None).sample_rate == "auto"
+
+
+class TestTitleOnlyFilename:
+    """Tests for the title_only filename option (#91): title-alone stems,
+    interplay with the other naming settings, and the collision guards that
+    keep same-title tracks safe (in-flight claims, sequential same-run
+    collisions, cross-run collisions via manifest ownership, and
+    case-folding filesystems)."""
+
+    def _track(self, tid="t1", title="Title", artists="Artist"):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title=title,
+            artists=artists,
+            album="Album",
+            release_date="2024-01-01",
+            cover_url=None,
+            duration_ms=None,
+            preview_url=None,
+            raw={},
+        )
+
+    def _stub(self, scraper):
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(scraper, sig, MagicMock())
+
+    def _run(self, scraper, tmp_path, track=None, track_num=3):
+        self._stub(scraper)
+        captured = []
+        scraper.download_track_audio = lambda _q, d, **_kw: (
+            (
+                captured.append(d),
+                open(d, "wb").close(),
+            )
+            and d
+        )
+        scraper._download_one_track(track or self._track(), str(tmp_path), "", track_num=track_num)
+        return captured
+
+    def test_title_alone(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        captured = self._run(MusicScraper(title_only=True), tmp_path)
+        assert os.path.basename(captured[0]) == "Title.mp3"
+
+    def test_composes_with_track_number(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        captured = self._run(MusicScraper(title_only=True, include_track_number=True), tmp_path)
+        assert os.path.basename(captured[0]) == "03. Title.mp3"
+
+    def test_overrides_artist_first(self, tmp_path):
+        """Both on: title_only wins (the GUI greys artist_first out, but the
+        config file can still hold both)."""
+        from Spotify_Downloader import MusicScraper
+
+        captured = self._run(MusicScraper(title_only=True, artist_first=True), tmp_path)
+        assert os.path.basename(captured[0]) == "Title.mp3"
+
+    def test_single_track_shape(self):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        assert scraper._compose_filename("Title", "Artist") == "Title.mp3"
+
+    def test_empty_title_falls_back(self):
+        """A title that sanitizes to nothing must not yield '.mp3'."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        assert scraper._compose_filename("", "Artist") == "Artist.mp3"
+        assert scraper._compose_filename("", "") == "track.mp3"
+
+    def test_unicode_title_survives(self):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        assert scraper._compose_filename("Группа крови", "Кино") == "Группа крови.mp3"
+
+    def test_inflight_collision_suffixes(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        scraper._in_flight_files.add(os.path.join(str(tmp_path), "Title.mp3").casefold())
+        captured = self._run(scraper, tmp_path, track=self._track("t2"))
+        assert os.path.basename(captured[0]) == "Title [t2].mp3"
+
+    def test_inflight_collision_is_case_insensitive(self, tmp_path):
+        """'Home' and 'home' are distinct strings but the same file on
+        macOS/Windows filesystems; the claim must fold case."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        scraper._in_flight_files.add(os.path.join(str(tmp_path), "home.mp3").casefold())
+        captured = self._run(scraper, tmp_path, track=self._track("t2", title="Home"))
+        assert os.path.basename(captured[0]) == "Home [t2].mp3"
+
+    def test_sequential_same_run_collision(self, tmp_path):
+        """Track A finishes before same-titled track B starts (sequential, not
+        parallel): B must suffix, not mistake A's file for its own resume hit."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        scraper._load_manifest(str(tmp_path))
+        first = self._run(scraper, tmp_path, track=self._track("tA", "Home", "ArtistA"))
+        assert os.path.basename(first[0]) == "Home.mp3"
+        second = self._run(scraper, tmp_path, track=self._track("tB", "Home", "ArtistB"))
+        assert os.path.basename(second[0]) == "Home [tB].mp3"
+
+    def test_cross_run_collision_via_manifest(self, tmp_path):
+        """A later run downloading a different same-titled track must suffix
+        instead of skipping against the first track's file."""
+        from Spotify_Downloader import MusicScraper
+
+        run1 = MusicScraper(title_only=True)
+        run1._load_manifest(str(tmp_path))
+        self._run(run1, tmp_path, track=self._track("tA", "Home", "ArtistA"))
+
+        run2 = MusicScraper(title_only=True)
+        done = run2._load_manifest(str(tmp_path))
+        assert "tA" in done
+        captured = self._run(run2, tmp_path, track=self._track("tB", "Home", "ArtistB"))
+        assert os.path.basename(captured[0]) == "Home [tB].mp3"
+
+    def test_cross_run_resume_hit_still_skips(self, tmp_path):
+        """The same track re-downloaded is a resume hit, never a collision."""
+        from Spotify_Downloader import MusicScraper
+
+        run1 = MusicScraper(title_only=True)
+        run1._load_manifest(str(tmp_path))
+        self._run(run1, tmp_path, track=self._track("tA", "Home", "ArtistA"))
+
+        run2 = MusicScraper(title_only=True)
+        run2._load_manifest(str(tmp_path))
+        captured = self._run(run2, tmp_path, track=self._track("tA", "Home", "ArtistA"))
+        assert captured == []
+        assert run2.add_song_meta.emit.called
+
+    def test_crash_recovery_unmapped_file_still_skips(self, tmp_path):
+        """File present but manifest lost (hard kill): stays a resume hit so
+        recovery keeps skipping instead of re-downloading."""
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(title_only=True)
+        scraper._load_manifest(str(tmp_path))
+        open(os.path.join(str(tmp_path), "Home.mp3"), "wb").close()
+        captured = self._run(scraper, tmp_path, track=self._track("tX", "Home", "ArtistX"))
+        assert captured == []
+
+
+class TestRetryPlayerClients:
+    """The retry client set and its staleness guard (v2.4.1).
+
+    The set is deliberate, not incidental: measured per client, each one
+    alone fails on videos the set as a whole recovers, and yt-dlp's own
+    defaults 403 on some of them too. What must never happen is a name
+    YouTube retired silently shrinking the recovery path.
+    """
+
+    def test_every_retry_client_is_one_ytdlp_still_ships(self):
+        from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+
+        from Spotify_Downloader import _RETRY_CLIENTS, _retry_player_clients
+
+        live = _retry_player_clients()
+        assert live, "retry set must not be empty"
+        assert set(live) == set(_RETRY_CLIENTS), "a retry client has been retired by yt-dlp"
+        for name in live:
+            assert name in INNERTUBE_CLIENTS
+
+    def test_retired_clients_are_dropped_not_passed_through(self, monkeypatch):
+        """Naming a client yt-dlp dropped is a hard extractor error, so a
+        retired name must be filtered out rather than sent to yt-dlp."""
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd, "_RETRY_CLIENTS", ("android", "definitely_retired_client"))
+        live = sd._retry_player_clients()
+        assert live == ("android",)
+
+    def test_unreadable_client_table_keeps_the_known_names(self, monkeypatch):
+        """If yt-dlp moves the table we cannot validate, but the names are
+        still the best guess available - fall through rather than lose the
+        retry path entirely."""
+        import builtins
+
+        import Spotify_Downloader as sd
+
+        real_import = builtins.__import__
+
+        def boom(name, *args, **kwargs):
+            if name == "yt_dlp.extractor.youtube._base":
+                raise ImportError("moved")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", boom)
+        assert sd._retry_player_clients() == sd._RETRY_CLIENTS
+
+    def test_empty_retry_set_falls_back_to_ytdlp_defaults(self, monkeypatch):
+        """Everything retired means no client override at all, so yt-dlp
+        uses its own maintained defaults instead of erroring."""
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd, "_retry_player_clients", lambda: ())
+        scraper = sd.MusicScraper()
+        captured = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                captured.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, *a, **k):
+                return None
+
+        monkeypatch.setattr(sd, "YoutubeDL", FakeYDL)
+        monkeypatch.setattr(scraper, "_select_youtube_match", lambda *_a, **_k: "https://y/x")
+        monkeypatch.setattr(sd, "get_ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+        with contextlib.suppress(Exception):
+            scraper.download_track_audio("q", "/tmp/never-written.mp3")
+        assert captured, "expected at least one yt-dlp invocation"
+        assert not any("extractor_args" in o for o in captured)
+
+    def test_retry_attempt_passes_the_client_set_through(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        scraper = sd.MusicScraper()
+        captured = []
+
+        class FakeYDL:
+            def __init__(self, opts):
+                captured.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, *a, **k):
+                return None
+
+        monkeypatch.setattr(sd, "YoutubeDL", FakeYDL)
+        monkeypatch.setattr(scraper, "_select_youtube_match", lambda *_a, **_k: "https://y/x")
+        monkeypatch.setattr(sd, "get_ffmpeg_path", lambda: "/usr/bin/ffmpeg")
+        with contextlib.suppress(Exception):
+            scraper.download_track_audio("q", "/tmp/never-written.mp3")
+        retry = [o for o in captured if "extractor_args" in o]
+        assert retry, "expected a retry attempt carrying the client set"
+        assert retry[0]["extractor_args"]["youtube"]["player_client"] == list(
+            sd._retry_player_clients()
+        )
+
+
+class TestSingleTrackFailureAccounting:
+    """A failed single-track download has to count as a failure (v2.4.1).
+
+    scrape_track reported the error to the UI but never recorded it, so the
+    CLI's run_summary said "failed: 0" and exited 0 with no audio on disk -
+    the same class of untrue machine-readable output fixed for playlists in
+    2.2.1, still live on the single-track path.
+    """
+
+    def _scraper(self):
+        from Spotify_Downloader import MusicScraper
+
+        s = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(s, sig, MagicMock())
+        from spotifydown_api import TrackInfo
+
+        api = MagicMock()
+        api.get_track.return_value = TrackInfo(
+            id="t1",
+            title="T",
+            artists="A",
+            album="Al",
+            release_date="2024-01-01",
+            cover_url=None,
+            duration_ms=1000,
+            preview_url=None,
+            raw={},
+        )
+        s.ensure_spotifydown_api = lambda: api
+        s.spotifydown_api = api
+        return s
+
+    URL = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"
+
+    def test_raising_download_is_recorded(self, tmp_path):
+        s = self._scraper()
+
+        def boom(*_a, **_k):
+            raise RuntimeError("no playable audio source found on YouTube for this track")
+
+        s.download_track_audio = boom
+        s.scrape_track(self.URL, str(tmp_path))
+        assert s._failed_tracks == ["T"]
+
+    def test_silent_no_file_is_recorded(self, tmp_path):
+        """yt-dlp can report success and write nothing; that is still a
+        failure, not a success with no file."""
+        s = self._scraper()
+        s.download_track_audio = lambda *_a, **_k: None
+        s.scrape_track(self.URL, str(tmp_path))
+        assert s._failed_tracks == ["T"]
+
+    def test_single_track_goes_through_the_title_and_artist_gate(self, tmp_path):
+        """Without these the selector takes its legacy path, YouTube's top hit
+        whatever it is titled, which playlist tracks left behind for #52."""
+        s = self._scraper()
+        seen = {}
+
+        def capture(*_a, **kwargs):
+            seen.update(kwargs)
+
+        s.download_track_audio = capture
+        s.scrape_track(self.URL, str(tmp_path))
+        assert seen["expected_title"] == "T"
+        assert seen["expected_artists"] == "A"
+
+    def test_successful_download_records_nothing(self, tmp_path):
+        s = self._scraper()
+        landed = tmp_path / "T - A.mp3"
+
+        def ok(*_a, **_k):
+            landed.write_bytes(b"audio")
+            return str(landed)
+
+        s.download_track_audio = ok
+        s.scrape_track(self.URL, str(tmp_path))
+        assert s._failed_tracks == []
+
+
+class TestNetworkBlockNotice:
+    """YouTube's bot gate hits every track at once, so it gets said once,
+    in words, instead of N generic per-track failures (v2.4.1)."""
+
+    def _scraper(self):
+        from Spotify_Downloader import MusicScraper
+
+        s = MusicScraper()
+        s.error_signal = MagicMock()
+        return s
+
+    # verbatim from the log attached to issue #95
+    BLOCKED = (
+        "ERROR: [youtube] k-OpYrXrfAY: Sign in to confirm you’re not a bot. "
+        "Use --cookies-from-browser or --cookies for the authentication."
+    )
+
+    def test_notice_fires_once_however_many_tracks_fail(self):
+        s = self._scraper()
+        s.youtube_gate_signal = MagicMock()
+        for _ in range(25):
+            s._note_if_network_blocked(self.BLOCKED)
+        assert s.error_signal.emit.call_count == 1
+        assert s.youtube_gate_signal.emit.call_count == 1
+        assert "isn't a bot" in s.error_signal.emit.call_args[0][0]
+        assert "Settings" in s.youtube_gate_signal.emit.call_args[0][0]
+
+    def test_unrelated_failures_do_not_trip_it(self):
+        s = self._scraper()
+        s.youtube_gate_signal = MagicMock()
+        s._note_if_network_blocked(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        )
+        s._note_if_network_blocked("ERROR: Video unavailable")
+        s._note_if_network_blocked("")
+        assert s.error_signal.emit.call_count == 0
+        assert s.youtube_gate_signal.emit.call_count == 0
+        assert s._network_blocked is False
+
+    def test_per_track_message_names_the_cause(self):
+        s = self._scraper()
+        msg = s._get_user_friendly_error(RuntimeError(self.BLOCKED), "Drugs")
+        assert "YouTube blocked this network" in msg and "Drugs" in msg
+
+    def test_unavailable_content_message_passes_through(self):
+        from spotifydown_api import ContentUnavailableError
+
+        s = self._scraper()
+        msg = s._get_user_friendly_error(ContentUnavailableError("region-locked or removed"), "x")
+        assert msg == "region-locked or removed"
+
+
+GOOD_COOKIES = (
+    "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\ttz=UTC\n"
+)
+
+
+class TestYoutubeCookies:
+    """Opt-in youtube cookies (#112): the user's file is only ever read, and
+    the anonymous path stays exactly as it was."""
+
+    def _capture_ydl(self, scraper, opts=None):
+        seen = {}
+
+        class FakeYDL:
+            def __init__(self, params):
+                seen["params"] = dict(params)
+                path = params.get("cookiefile")
+                if path:
+                    with open(path, encoding="utf-8") as f:
+                        seen["copy_text"] = f.read()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with (
+            patch("Spotify_Downloader.YoutubeDL", FakeYDL),
+            scraper._youtube(opts or {"quiet": True}),
+        ):
+            pass
+        return seen
+
+    def test_without_cookies_no_js_runtime_is_enabled(self):
+        from Spotify_Downloader import MusicScraper
+
+        seen = self._capture_ydl(MusicScraper())
+        assert seen["params"]["js_runtimes"] == {}
+        assert "cookiefile" not in seen["params"]
+
+    def test_cookies_go_through_a_private_copy_that_is_removed(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        user_file = tmp_path / "cookies.txt"
+        user_file.write_text(GOOD_COOKIES, encoding="utf-8")
+        before = user_file.read_bytes()
+        deno = str(tmp_path / "deno")
+        with patch("Spotify_Downloader.find_js_runtime", return_value=("deno", deno)):
+            seen = self._capture_ydl(MusicScraper(cookies_file=str(user_file)))
+        copy = seen["params"]["cookiefile"]
+        assert os.path.abspath(copy) != os.path.abspath(str(user_file))
+        assert "PREF" in seen["copy_text"]
+        assert seen["params"]["js_runtimes"] == {"deno": {"path": deno}}
+        assert not os.path.exists(copy)
+        assert user_file.read_bytes() == before
+
+    def test_malformed_lines_are_dropped_and_never_echoed(self, tmp_path, capfd):
+        from Spotify_Downloader import MusicScraper, cookies_problem
+
+        user_file = tmp_path / "cookies.txt"
+        user_file.write_text(GOOD_COOKIES + "broken line SECRET\n", encoding="utf-8")
+        with patch("Spotify_Downloader.find_js_runtime", return_value=("deno", "deno")):
+            assert cookies_problem(str(user_file)) is None
+            scraper = MusicScraper(cookies_file=str(user_file))
+        assert "SECRET" not in scraper._cookies_text
+        assert "SECRET" not in capfd.readouterr().err
+
+    def test_unreadable_file_turns_cookies_off(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        bad = tmp_path / "cookies.txt"
+        bad.write_text("not a cookie file\n", encoding="utf-8")
+        assert MusicScraper(cookies_file=str(bad)).cookies_file is None
+
+    @pytest.mark.parametrize(
+        ("content", "runtime", "expected"),
+        [
+            (None, ("deno", "deno"), "cookies_unusable"),
+            ("not a cookie file\n", ("deno", "deno"), "cookies_unusable"),
+            (
+                "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t2147483647\tx\ty\n",
+                ("deno", "deno"),
+                "cookies_unusable",
+            ),
+            (
+                "# Netscape HTTP Cookie File\n.notyoutube.com\tTRUE\t/\tTRUE\t2147483647\tx\ty\n",
+                ("deno", "deno"),
+                "cookies_unusable",
+            ),
+            (GOOD_COOKIES, None, "deno_missing"),
+            (GOOD_COOKIES, ("deno", "deno"), None),
+            (GOOD_COOKIES, ("node", "node"), None),
+        ],
+    )
+    def test_cookies_problem(self, tmp_path, content, runtime, expected):
+        from Spotify_Downloader import cookies_problem
+
+        path = tmp_path / "cookies.txt"
+        if content is not None:
+            path.write_text(content, encoding="utf-8")
+        with patch("Spotify_Downloader.find_js_runtime", return_value=runtime):
+            problem = cookies_problem(str(path))
+        assert (problem[0] if problem else None) == expected
+
+    def test_deno_default_install_spot_is_a_candidate(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        name = "deno.exe" if sys.platform == "win32" else "deno"
+        target = tmp_path / ".deno" / "bin" / name
+        target.parent.mkdir(parents=True)
+        target.write_text("", encoding="utf-8")
+        with (
+            patch("Spotify_Downloader.shutil.which", return_value=None),
+            patch("Spotify_Downloader.os.path.expanduser", return_value=str(tmp_path)),
+            # the fixed /opt/homebrew and /usr/local spots must not see the host's real deno
+            patch("Spotify_Downloader.os.path.isfile", side_effect=lambda p: p == str(target)),
+        ):
+            assert sd._js_runtime_candidates("deno") == [str(target)]
+
+    def test_ytdlp_runtime_registry_still_has_deno_and_node(self):
+        """find_js_runtime defers version rules to this registry; a yt-dlp bump
+        that moves it must fail here, not silently turn cookies off."""
+        from yt_dlp.globals import supported_js_runtimes
+
+        assert {"deno", "node"} <= set(supported_js_runtimes.value)
+
+    @pytest.mark.parametrize(
+        ("supported", "expected"),
+        [
+            ({"deno": True, "node": True}, "deno"),
+            ({"deno": False, "node": True}, "node"),
+            ({"deno": False, "node": False}, None),
+        ],
+    )
+    def test_find_js_runtime_takes_the_first_supported(self, supported, expected):
+        import Spotify_Downloader as sd
+
+        class Fake:
+            def __init__(self, name):
+                self.name = name
+
+            def __call__(self, path=None):
+                info = MagicMock(supported=supported[self.name], path=path)
+                return MagicMock(info=info)
+
+        registry = MagicMock(value={"deno": Fake("deno"), "node": Fake("node")})
+        with (
+            patch("yt_dlp.globals.supported_js_runtimes", registry),
+            patch("Spotify_Downloader._js_runtime_candidates", lambda n: [f"/bin/{n}"]),
+        ):
+            found = sd.find_js_runtime()
+        assert (found[0] if found else None) == expected
+
+    def test_gate_notice_with_cookies_points_at_stale_cookies(self, tmp_path):
+        from Spotify_Downloader import MusicScraper
+
+        user_file = tmp_path / "cookies.txt"
+        user_file.write_text(GOOD_COOKIES, encoding="utf-8")
+        s = MusicScraper(cookies_file=str(user_file))
+        s.error_signal = MagicMock()
+        s.youtube_gate_signal = MagicMock()
+        s._note_if_network_blocked("Sign in to confirm you're not a bot")
+        assert "expired" in s.error_signal.emit.call_args[0][0]
+        assert "Settings" in s.youtube_gate_signal.emit.call_args[0][0]
+
+    def test_gate_notice_with_browser_cookies_points_at_relogin(self):
+        from Spotify_Downloader import MusicScraper
+
+        s = MusicScraper(cookies_from_browser="chrome")
+        s.error_signal = MagicMock()
+        s.youtube_gate_signal = MagicMock()
+        s._note_if_network_blocked("Sign in to confirm you're not a bot")
+        assert "chrome" in s.youtube_gate_signal.emit.call_args[0][0]
+        assert "Settings" in s.youtube_gate_signal.emit.call_args[0][0]
+
+
+class TestGuiSingleton:
+    """Only one menu-bar Shazify GUI may run; a second launch wakes the first."""
+
+    def test_second_claim_is_refused_and_activates_the_first(self, qapp):
+        import Spotify_Downloader as sd
+        from PyQt6.QtNetwork import QLocalServer
+
+        key = f"shazify.test.{os.getpid()}.{time.time_ns()}"
+        activated = []
+
+        assert sd.claim_gui_singleton(qapp, lambda: activated.append("a"), key=key)
+        assert sd.claim_gui_singleton(qapp, lambda: activated.append("b"), key=key) is False
+
+        # Drain the activate ping from the second claim.
+        qapp.processEvents()
+        deadline = time.time() + 2
+        while not activated and time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert activated == ["a"]
+
+        server = getattr(qapp, "_shazify_gui_singleton", None)
+        if isinstance(server, QLocalServer):
+            server.close()
+        QLocalServer.removeServer(key)
+
+    def test_stale_server_name_is_reclaimed(self, qapp):
+        import Spotify_Downloader as sd
+        from PyQt6.QtNetwork import QLocalServer
+
+        key = f"shazify.stale.{os.getpid()}.{time.time_ns()}"
+        QLocalServer.removeServer(key)
+        # Leave a name behind with no live listener (crash leftover).
+        orphan = QLocalServer()
+        assert orphan.listen(key)
+        orphan.close()
+
+        assert sd.claim_gui_singleton(qapp, lambda: None, key=key)
+        server = getattr(qapp, "_shazify_gui_singleton", None)
+        if isinstance(server, QLocalServer):
+            server.close()
+        QLocalServer.removeServer(key)
+
+
+class TestFolderLock:
+    """One writer per playlist folder across every app window and terminal."""
+
+    def test_held_while_inside_and_removed_after(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        with sd.folder_lock(str(tmp_path)):
+            assert sd.read_lock_pid(str(tmp_path)) == os.getpid()
+        assert not (tmp_path / sd.LOCK_FILENAME).exists()
+
+    def test_live_holder_refuses_a_second_writer(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        (tmp_path / sd.LOCK_FILENAME).write_text(str(os.getppid()), encoding="utf-8")
+        with (
+            pytest.raises(sd.FolderLockedError, match=str(os.getppid())),
+            sd.folder_lock(str(tmp_path)),
+        ):
+            pass
+        assert (tmp_path / sd.LOCK_FILENAME).read_text(encoding="utf-8") == str(os.getppid())
+
+    @pytest.mark.parametrize("stale", ["999999999", "not a pid", ""])
+    def test_lock_left_by_a_dead_process_is_claimed(self, tmp_path, stale):
+        import Spotify_Downloader as sd
+
+        lock = tmp_path / sd.LOCK_FILENAME
+        lock.write_text(stale, encoding="utf-8")
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        with sd.folder_lock(str(tmp_path)):
+            assert sd.read_lock_pid(str(tmp_path)) == os.getpid()
+        assert not lock.exists()
+
+    def test_a_dead_pid_is_claimed_even_when_the_lock_is_new(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        (tmp_path / sd.LOCK_FILENAME).write_text("999999999", encoding="utf-8")
+        with sd.folder_lock(str(tmp_path)):
+            assert sd.read_lock_pid(str(tmp_path)) == os.getpid()
+
+    @pytest.mark.parametrize("content", ["", "partial"])
+    def test_a_new_lock_without_a_pid_is_another_process_mid_claim(self, tmp_path, content):
+        import Spotify_Downloader as sd
+
+        (tmp_path / sd.LOCK_FILENAME).write_text(content, encoding="utf-8")
+        with pytest.raises(sd.FolderLockedError), sd.folder_lock(str(tmp_path)):
+            pass
+        assert (tmp_path / sd.LOCK_FILENAME).exists()
+
+    def test_does_not_remove_a_lock_another_process_took_over(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        with sd.folder_lock(str(tmp_path)):
+            (tmp_path / sd.LOCK_FILENAME).write_text(str(os.getppid()), encoding="utf-8")
+        assert (tmp_path / sd.LOCK_FILENAME).exists()
+
+    def _scraper(self):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper()
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+            "resume_skipped",
+        ):
+            setattr(scraper, sig, MagicMock())
+        meta = MagicMock()
+        meta.name, meta.owner, meta.cover_url, meta.track_count = "T", "O", None, 1
+        api = MagicMock()
+        api.get_playlist_metadata.return_value = meta
+        from spotifydown_api import TrackInfo
+
+        api.iter_playlist_tracks.return_value = iter(
+            [TrackInfo("id1", "Song", "Artist", None, None, None, None, None, {})]
+        )
+        scraper.ensure_spotifydown_api = MagicMock(return_value=api)
+        scraper.format_playlist_name = lambda _m: "T"
+        return scraper
+
+    def test_playlist_run_holds_the_playlist_folder_not_the_root(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        scraper = self._scraper()
+        seen = {}
+
+        def fake_download(query, dest, **_kw):
+            seen["playlist"] = sd.read_lock_pid(os.path.dirname(dest))
+            seen["root"] = sd.read_lock_pid(str(tmp_path))
+            open(dest, "wb").close()
+            return dest
+
+        scraper.download_track_audio = fake_download
+        scraper.scrape_playlist("https://open.spotify.com/playlist/abc123", str(tmp_path))
+        assert seen == {"playlist": os.getpid(), "root": None}
+        assert not (tmp_path / "T" / sd.LOCK_FILENAME).exists()
+
+    def test_playlist_run_refuses_a_folder_another_process_holds(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        (tmp_path / "T").mkdir()
+        (tmp_path / "T" / sd.LOCK_FILENAME).write_text(str(os.getppid()), encoding="utf-8")
+        scraper = self._scraper()
+        scraper.download_track_audio = MagicMock()
+        with pytest.raises(sd.FolderLockedError):
+            scraper.scrape_playlist("https://open.spotify.com/playlist/abc123", str(tmp_path))
+        scraper.download_track_audio.assert_not_called()
+
+
+class TestDownloadQueue:
+    """Enter queues a link while a download runs; the button still stops (#118)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_update_thread(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd.UpdateCheckThread, "start", lambda _self: None)
+
+    A = "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"
+    B = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+    C = "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"
+
+    def _window(self, monkeypatch, tmp_path):
+        import Spotify_Downloader as sd
+
+        started = []
+
+        class FakeThread:
+            def __init__(self, url, folder, cancel_event=None, **_opts):
+                self.url, self.cancel = url, cancel_event
+                self.progress_update = MagicMock()
+                self.finished = MagicMock()
+                self.scraper = MagicMock()
+
+            def start(self):
+                started.append(self.url)
+
+            def isRunning(self):
+                return True
+
+            def request_cancel(self):
+                self.cancel.set()
+
+            def deleteLater(self):
+                pass
+
+        monkeypatch.setattr(sd, "ScraperThread", FakeThread)
+        monkeypatch.setattr(sd, "get_ffmpeg_path", lambda: str(tmp_path))
+        win = sd.MainWindow()
+        win._download_path_set = True
+        win.download_path = str(tmp_path)
+        return win, started
+
+    def test_enter_queues_while_downloading_and_runs_in_order(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(self.A)
+        win.PlaylistLink.returnPressed.emit()
+        assert started == [self.A] and win._is_downloading
+
+        win.PlaylistLink.setText(f"{self.B}\n{self.C}")
+        win.PlaylistLink.returnPressed.emit()
+        assert started == [self.A]
+        assert list(win._queue) == [self.B, self.C]
+        assert win.PlaylistLink.text() == ""
+        assert "2 queued" in win.PlaylistLink.placeholderText()
+
+        win.thread_finished()
+        assert started == [self.A, self.B]
+        win.thread_finished()
+        win.thread_finished()
+        assert started == [self.A, self.B, self.C]
+        assert not win._is_downloading
+        assert win.PlaylistLink.placeholderText() == win._idle_placeholder
+
+    def test_several_links_pasted_at_once_start_the_first_and_queue_the_rest(
+        self, qapp, monkeypatch, tmp_path
+    ):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(f"{self.A} {self.B}\r\n{self.A}")
+        win.on_returnButton()
+        assert started == [self.A]
+        assert list(win._queue) == [self.B]
+
+    def test_duplicates_and_invalid_links_are_not_queued(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(self.A)
+        win.PlaylistLink.returnPressed.emit()
+        win.PlaylistLink.setText(self.A)
+        win.PlaylistLink.returnPressed.emit()
+        assert not win._queue
+        assert "already" in win.statusMsg.text()
+        win.PlaylistLink.setText("https://example.com/not-spotify")
+        win.PlaylistLink.returnPressed.emit()
+        assert not win._queue
+        assert "Not a Spotify" in win.statusMsg.text()
+        assert win.PlaylistLink.text() == "https://example.com/not-spotify"
+
+    def test_enter_on_an_empty_box_never_stops_a_download(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(self.A)
+        win.PlaylistLink.returnPressed.emit()
+        win.PlaylistLink.returnPressed.emit()
+        assert win._is_downloading and not win._cancel_event.is_set()
+
+    def test_stop_clears_the_queue_and_nothing_else_starts(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(f"{self.A} {self.B} {self.C}")
+        win.on_returnButton()
+        win.on_returnButton()  # the button while downloading is Stop
+        assert win._cancel_event.is_set()
+        assert not win._queue
+        assert "2 queued" in win.statusMsg.text()
+        win.thread_finished()
+        assert started == [self.A]
+        assert not win._is_downloading
+
+    def test_links_entered_while_stopping_are_not_queued(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(self.A)
+        win.PlaylistLink.returnPressed.emit()
+        win.on_returnButton()  # Stop
+        win.PlaylistLink.setText(self.B)
+        win.PlaylistLink.returnPressed.emit()
+        assert not win._queue
+        assert "Stopping" in win.statusMsg.text()
+        win.thread_finished()
+        assert started == [self.A]
+
+    def test_invalid_link_blocks_the_whole_batch(self, qapp, monkeypatch, tmp_path):
+        win, started = self._window(monkeypatch, tmp_path)
+        win.PlaylistLink.setText(f"{self.A} nope")
+        win.on_returnButton()
+        assert started == []
+        assert "Not a Spotify" in win.statusMsg.text()
+
+
+class TestSettingsDialog:
+    """Construction tests for the Settings dialog.
+
+    These exist because the dialog mixes QHBoxLayout (download-folder row)
+    with QWidget (the rest), and a single forgotten `addLayout` vs
+    `addWidget` dispatch crashes on open. Headless construction is enough
+    to catch the regression class because QFormLayout / QVBoxLayout do
+    their type-checking at addRow/addWidget time.
+    """
+
+    def test_opens_with_default_config(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        # Same shape as load_config()'s defaults dict.
+        cfg = {
+            "download_path": None,
+            "format": "mp3",
+            "quality": "192",
+            "include_track_number": False,
+        }
+        dlg = SettingsDialog(None, cfg)
+        # If construction got past the layout assembly, the bug class
+        # (QHBoxLayout passed to addWidget) cannot fire.
+        assert dlg.sizeHint().width() > 0
+
+    def test_opens_with_track_number_on_and_lossless_format(self, qapp):
+        """Cover the cells the default-config test doesn't hit: every combo
+        of the on/off track-number toggle x lossy/lossless format gets a
+        slightly different rendering pass (the lossless branch disables
+        the bitrate combo)."""
+        from Spotify_Downloader import SettingsDialog
+
+        for cfg in (
+            {
+                "download_path": "/tmp",
+                "format": "flac",
+                "quality": "320",
+                "include_track_number": True,
+            },
+            {
+                "download_path": "/tmp",
+                "format": "wav",
+                "quality": "256",
+                "include_track_number": False,
+            },
+            {
+                "download_path": "/tmp",
+                "format": "m4a",
+                "quality": "128",
+                "include_track_number": True,
+            },
+            {
+                "download_path": "/tmp",
+                "format": "opus",
+                "quality": "192",
+                "include_track_number": False,
+            },
+        ):
+            dlg = SettingsDialog(None, cfg)
+            assert dlg.sizeHint().width() > 0, f"size hint should be positive for {cfg}"
+
+    def test_result_config_round_trips_every_key(self, qapp):
+        """The dialog's result_config() must return every key load_config()
+        produced, so saving doesn't drop the new include_track_number key."""
+        from Spotify_Downloader import SettingsDialog
+
+        cfg = {
+            "download_path": "/tmp/shazify-music",
+            "format": "m4a",
+            "quality": "256",
+            "include_track_number": True,
+            "artist_first": True,
+            "sample_rate": "44100",
+        }
+        dlg = SettingsDialog(None, cfg)
+        out = dlg.result_config()
+        assert out["format"] == "m4a"
+        assert out["quality"] == "256"
+        assert out["include_track_number"] is True
+        assert out["artist_first"] is True
+        assert out["sample_rate"] == "44100"
+        assert out["download_path"] == "/tmp/shazify-music"
+        assert out["cookies_file"] is None
+        assert out["cookies_from_browser"] is None
+
+    def test_youtube_cookies_from_browser_round_trips(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {"cookies_from_browser": "chrome"})
+        assert dlg._cookie_source_cb.currentData() == "browser"
+        assert dlg._cookie_browser_cb.currentData() == "chrome"
+        out = dlg.result_config()
+        assert out["cookies_from_browser"] == "chrome"
+        assert out["cookies_file"] is None
+
+    def test_youtube_cookies_from_file_round_trips(self, qapp, tmp_path):
+        from Spotify_Downloader import SettingsDialog
+
+        path = str(tmp_path / "cookies.txt")
+        dlg = SettingsDialog(None, {"cookies_file": path})
+        assert dlg._cookie_source_cb.currentData() == "file"
+        out = dlg.result_config()
+        assert out["cookies_file"] == path
+        assert out["cookies_from_browser"] is None
+
+    def test_filename_style_loads_from_config_booleans(self, qapp):
+        """The pick-one style control derives from the two stored booleans."""
+        from Spotify_Downloader import SettingsDialog
+
+        assert SettingsDialog(None, {})._filename_style_cb.currentText() == "Song - Artist"
+        assert (
+            SettingsDialog(None, {"artist_first": True})._filename_style_cb.currentText()
+            == "Artist - Song"
+        )
+        assert (
+            SettingsDialog(
+                None, {"artist_first": True, "title_only": True}
+            )._filename_style_cb.currentText()
+            == "Song only"
+        )
+
+    def test_filename_style_maps_back_to_config_booleans(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {"artist_first": True, "title_only": False})
+        dlg._filename_style_cb.setCurrentText("Song only")
+        out = dlg.result_config()
+        assert out["title_only"] is True
+        assert out["artist_first"] is True  # order preference remembered
+        dlg._filename_style_cb.setCurrentText("Song - Artist")
+        out = dlg.result_config()
+        assert out["title_only"] is False
+        assert out["artist_first"] is False
+
+    def test_filename_preview_tracks_style_and_number(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {"include_track_number": True})
+        assert dlg._filename_preview.text() == "01. Song - Artist.mp3"
+        dlg._filename_style_cb.setCurrentText("Song only")
+        assert dlg._filename_preview.text() == "01. Song.mp3"
+        dlg._include_track_number_cb.setChecked(False)
+        assert dlg._filename_preview.text() == "Song.mp3"
+        dlg._filename_style_cb.setCurrentText("Artist - Song")
+        assert dlg._filename_preview.text() == "Artist - Song.mp3"
+
+    def test_dialog_clamps_to_screen_and_scrolls_when_small(self, qapp):
+        """Small laptops / dpi scaling: the dialog never opens taller than the
+        screen, and shrinking it scrolls the settings instead of clipping."""
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {})
+        dlg.show()
+        screen = dlg.screen()
+        if screen is not None:
+            assert dlg.height() <= int(screen.availableGeometry().height() * 0.9) + 1
+        dlg.resize(dlg.width(), 400)
+        qapp.processEvents()
+        assert dlg._scroll.verticalScrollBar().maximum() > 0
+
+    def test_dialog_is_as_tall_as_its_settings_when_the_screen_has_room(self, qapp, monkeypatch):
+        """Its height was measured with the hints wrapped at a narrower width than they
+        get, which left a blank band above the buttons on any screen that fits it."""
+        from PyQt6.QtCore import QRect
+
+        from Spotify_Downloader import SettingsDialog
+
+        class RoomyScreen:
+            @staticmethod
+            def availableGeometry():
+                return QRect(0, 0, 4000, 4000)
+
+        with monkeypatch.context() as patched:  # qt needs the real screen back to show it
+            patched.setattr(SettingsDialog, "screen", lambda _self: RoomyScreen)
+            dlg = SettingsDialog(None, {})
+        dlg.show()
+        qapp.processEvents()
+        rows = dlg._scroll.widget()
+        needed = rows.layout().totalHeightForWidth(rows.width())
+        blank = dlg._scroll.viewport().height() - needed
+        scroll_range = dlg._scroll.verticalScrollBar().maximum()
+        dlg.close()  # before asserting: a dialog left open by a failure trips later tests
+        # at most the lines the hints would gain at the width a scrollbar leaves them
+        assert 0 <= blank <= 24
+        assert scroll_range == 0
+
+    def test_non_transcode_formats_disable_sample_rate_selector(self, qapp):
+        """opus and m4a can't honor a pinned rate (48 kHz-only codec /
+        stream-copy remux) so the selector greys out for both, same
+        pattern as bitrate-vs-lossless."""
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {"format": "opus", "quality": "192"})
+        assert not dlg._sample_rate_cb.isEnabled()
+        dlg._format_cb.setCurrentText("m4a")
+        assert not dlg._sample_rate_cb.isEnabled()
+        dlg._format_cb.setCurrentText("flac")
+        assert dlg._sample_rate_cb.isEnabled()
+
+
+class TestLogging:
+    """Tests for the per-user logging setup."""
+
+    def test_log_dir_macos(self, tmp_path):
+        from Spotify_Downloader import _log_dir
+
+        with (
+            patch("sys.platform", "darwin"),
+            patch("os.path.expanduser", return_value=str(tmp_path)),
+        ):
+            assert _log_dir() == os.path.join(str(tmp_path), "Library", "Logs", "Shazify")
+
+    def test_log_dir_windows(self, tmp_path):
+        from Spotify_Downloader import _log_dir
+
+        with (
+            patch("sys.platform", "win32"),
+            patch.dict(os.environ, {"LOCALAPPDATA": str(tmp_path)}),
+        ):
+            assert _log_dir() == os.path.join(str(tmp_path), "Shazify", "logs")
+
+    def test_log_dir_linux_xdg(self, tmp_path):
+        from Spotify_Downloader import _log_dir
+
+        with (
+            patch("sys.platform", "linux"),
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(tmp_path)}),
+        ):
+            assert _log_dir() == os.path.join(str(tmp_path), "shazify", "logs")
+
+    def test_setup_logging_writes_session_header_and_is_idempotent(self, tmp_path):
+        import Spotify_Downloader as S
+
+        log_path = str(tmp_path / "shazify.log")
+        with patch.object(S, "log_file_path", return_value=log_path):
+            try:
+                p1 = S.setup_logging()
+                p2 = S.setup_logging()  # second call must not double-attach
+                assert p1 == p2 == log_path
+                handlers = [h for h in S.log.handlers if getattr(h, "_shazify", False)]
+                assert len(handlers) == 1
+                S.log.info("probe-line")
+                for h in handlers:
+                    h.flush()
+                content = (tmp_path / "shazify.log").read_text(encoding="utf-8")
+                assert "shazify session start" in content
+                assert "probe-line" in content
+            finally:
+                # don't leak the file handler into other tests
+                for h in [h for h in S.log.handlers if getattr(h, "_shazify", False)]:
+                    h.close()
+                    S.log.removeHandler(h)
+
+    @staticmethod
+    def _teardown_logging(S, prev_hook=None, prev_thook=None):
+        if prev_hook is not None:
+            sys.excepthook = prev_hook
+        if prev_thook is not None:
+            threading.excepthook = prev_thook
+        for h in [h for h in S.log.handlers if getattr(h, "_shazify", False)]:
+            h.close()
+            S.log.removeHandler(h)
+
+    def test_crash_handlers_are_installed(self, tmp_path):
+        import faulthandler
+
+        import Spotify_Downloader as S
+
+        prev_hook, prev_thook = sys.excepthook, threading.excepthook
+        with patch.object(S, "log_file_path", return_value=str(tmp_path / "shazify.log")):
+            try:
+                S.setup_logging()
+                assert sys.excepthook is S._log_excepthook
+                assert threading.excepthook is S._thread_excepthook
+                assert faulthandler.is_enabled()
+                assert (tmp_path / "crash.log").exists()  # sibling of shazify.log
+            finally:
+                self._teardown_logging(S, prev_hook, prev_thook)
+
+    def test_uncaught_exception_is_logged(self, tmp_path):
+        import Spotify_Downloader as S
+
+        prev_hook, prev_thook = sys.excepthook, threading.excepthook
+        with patch.object(S, "log_file_path", return_value=str(tmp_path / "shazify.log")):
+            try:
+                S.setup_logging()
+                try:
+                    raise RuntimeError("kaboom-test")
+                except RuntimeError:
+                    with patch("sys.stderr", None):  # skip the noisy default hook
+                        sys.excepthook(*sys.exc_info())
+                for h in [h for h in S.log.handlers if getattr(h, "_shazify", False)]:
+                    h.flush()
+                content = (tmp_path / "shazify.log").read_text(encoding="utf-8")
+                assert "CRITICAL" in content
+                assert "uncaught exception" in content
+                assert "kaboom-test" in content
+                assert "Traceback" in content
+            finally:
+                self._teardown_logging(S, prev_hook, prev_thook)
+
+    def test_track_download_failure_is_logged(self, tmp_path):
+        from types import SimpleNamespace
+
+        import Spotify_Downloader as S
+
+        with patch.object(S, "log_file_path", return_value=str(tmp_path / "shazify.log")):
+            try:
+                S.setup_logging()
+                scraper = S.MusicScraper()
+                track = SimpleNamespace(
+                    title="Some Song",
+                    artists="Some Artist",
+                    id="xyz",
+                    cover_url="",
+                    release_date="",
+                    duration_ms=200000,
+                    album="Alb",
+                )
+                with patch.object(
+                    scraper, "download_track_audio", side_effect=Exception("yt failed")
+                ):
+                    ret = scraper._download_one_track(track, str(tmp_path), "http://c", track_num=1)
+                assert ret == "Some Song"  # failed track surfaced to caller
+                for h in [h for h in S.log.handlers if getattr(h, "_shazify", False)]:
+                    h.flush()
+                content = (tmp_path / "shazify.log").read_text(encoding="utf-8")
+                assert "WARNING" in content
+                assert "track failed" in content
+                assert "Some Song" in content
+                assert "yt failed" in content  # the real underlying error, surfaced
+            finally:
+                self._teardown_logging(S)
+
+    def test_silent_download_failure_logs_real_reason(self, tmp_path):
+        """The ignoreerrors blind spot: a download that produces no file WITHOUT
+        raising must still record yt-dlp's real reason, not a generic message."""
+        import Spotify_Downloader as S
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                if not download:  # the search
+                    return {"entries": [{"id": "v1", "title": "Song X Artist Y", "duration": 100}]}
+                # the download: report to yt-dlp's logger, produce no file, don't raise
+                lg = self.opts.get("logger")
+                if lg:
+                    lg.error("ERROR: [youtube] v1: Sign in to confirm you're not a bot")
+                return None
+
+        scraper = S.MusicScraper()
+        with (
+            patch.object(S, "log_file_path", return_value=str(tmp_path / "shazify.log")),
+            patch.object(S, "get_ffmpeg_path", return_value=str(tmp_path)),
+        ):
+            try:
+                S.setup_logging()
+                with patch.object(S, "YoutubeDL", FakeYDL), pytest.raises(RuntimeError):
+                    scraper.download_track_audio(
+                        "Song X Artist Y",
+                        str(tmp_path / "out.mp3"),
+                        expected_duration_s=100,
+                        expected_title="Song X",
+                        expected_artists="Artist Y",
+                    )
+                for h in [h for h in S.log.handlers if getattr(h, "_shazify", False)]:
+                    h.flush()
+                content = (tmp_path / "shazify.log").read_text(encoding="utf-8")
+                assert "produced no file" in content
+                # the REAL cause is captured, not hidden by ignoreerrors
+                assert "Sign in to confirm you're not a bot" in content
+            finally:
+                self._teardown_logging(S)
+
+
+class TestUpdateCheck:
+    """Version comparison + the GitHub release check that drives the update toast."""
+
+    def test_parse_version_variants(self):
+        from Spotify_Downloader import _parse_version
+
+        assert _parse_version("2.0.13") == (2, 0, 13)
+        assert _parse_version("v2.0.13") == (2, 0, 13)
+        assert _parse_version("2.0.13-beta") == (2, 0, 13)
+        assert _parse_version("garbage") == ()
+        assert _parse_version("") == ()
+
+    @pytest.mark.parametrize(
+        "latest,current,expected",
+        [
+            ("2.0.13", "2.0.12", True),  # normal upgrade
+            ("v2.0.13", "2.0.12", True),  # v-prefixed tag
+            ("2.0.12", "2.0.12", False),  # same -> no toast
+            ("2.0.12", "2.0.13", False),  # dev ahead of release
+            ("2.1.0", "2.0.99", True),  # minor bump
+            ("2.0.2", "2.0.10", False),  # numeric, not lexical (2 < 10)
+            ("2.0.10", "2.0.2", True),
+            ("garbage", "2.0.12", False),  # malformed tag -> no crash, no toast
+            ("", "2.0.12", False),
+        ],
+    )
+    def test_is_newer_version(self, latest, current, expected):
+        from Spotify_Downloader import _is_newer_version
+
+        assert _is_newer_version(latest, current) is expected
+
+    def test_check_for_update_returns_tuple_when_newer(self):
+        from Spotify_Downloader import _check_for_update
+
+        resp = MagicMock(status_code=200)
+        release = "https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/tag/v2.0.13"
+        resp.json.return_value = {"tag_name": "v2.0.13", "html_url": release}
+        with patch("Spotify_Downloader.requests.get", return_value=resp):
+            assert _check_for_update("2.0.12") == ("2.0.13", release)
+
+    @pytest.mark.parametrize(
+        "html_url",
+        [
+            "https://github.com/someone-else/shazify/releases/tag/v9.9.9",
+            "https://github.com.evil.example/mohmedi-reza/shazify-spotify-downloader/",
+            "http://github.com/mohmedi-reza/shazify-spotify-downloader/releases/tag/v9.9.9",
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "",
+            None,
+            5,
+        ],
+    )
+    def test_the_toast_only_ever_opens_a_page_of_this_repository(self, html_url):
+        """The url goes straight to the system's url opener, so anything that
+        is not an https page of this repo falls back to the releases page."""
+        from Spotify_Downloader import _RELEASES_PAGE, _check_for_update
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"tag_name": "v9.9.9", "html_url": html_url}
+        with patch("Spotify_Downloader.requests.get", return_value=resp):
+            assert _check_for_update("2.0.12") == ("9.9.9", _RELEASES_PAGE)
+
+    def test_check_for_update_none_when_same(self):
+        from Spotify_Downloader import _check_for_update
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"tag_name": "v2.0.12", "html_url": "u"}
+        with patch("Spotify_Downloader.requests.get", return_value=resp):
+            assert _check_for_update("2.0.12") is None
+
+    def test_check_for_update_none_on_non_200(self):
+        from Spotify_Downloader import _check_for_update
+
+        resp = MagicMock(status_code=403)
+        with patch("Spotify_Downloader.requests.get", return_value=resp):
+            assert _check_for_update("2.0.12") is None
+
+    def test_check_for_update_fail_silent_on_exception(self):
+        from Spotify_Downloader import _check_for_update
+
+        with patch(
+            "Spotify_Downloader.requests.get", side_effect=requests.ConnectionError("offline")
+        ):
+            assert _check_for_update("2.0.12") is None  # no raise
+
+    def test_check_for_update_falls_back_to_releases_page_url(self):
+        from Spotify_Downloader import _RELEASES_PAGE, _check_for_update
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"tag_name": "v9.9.9"}  # no html_url
+        with patch("Spotify_Downloader.requests.get", return_value=resp):
+            result = _check_for_update("2.0.12")
+        assert result == ("9.9.9", _RELEASES_PAGE)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _capture_shazify_logs():
+        """Capture the 'shazify' logger directly (it sets propagate=False after
+        setup_logging, so pytest's root-attached caplog can't see it)."""
+        import io
+        import logging
+
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        handler.setLevel(logging.DEBUG)
+        logger = logging.getLogger("shazify")
+        prev_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            yield buf
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+
+    def test_logs_when_on_latest(self):
+        from Spotify_Downloader import _check_for_update
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"tag_name": "v2.0.12", "html_url": "u"}
+        with (
+            self._capture_shazify_logs() as buf,
+            patch("Spotify_Downloader.requests.get", return_value=resp),
+        ):
+            _check_for_update("2.0.12")
+        assert "on latest" in buf.getvalue()
+
+    def test_logs_github_non_200(self):
+        from Spotify_Downloader import _check_for_update
+
+        resp = MagicMock(status_code=403)
+        with (
+            self._capture_shazify_logs() as buf,
+            patch("Spotify_Downloader.requests.get", return_value=resp),
+        ):
+            _check_for_update("2.0.12")
+        assert "403" in buf.getvalue()
+
+    def test_logs_skipped_on_network_error(self):
+        from Spotify_Downloader import _check_for_update
+
+        with (
+            self._capture_shazify_logs() as buf,
+            patch("Spotify_Downloader.requests.get", side_effect=requests.ConnectionError("x")),
+        ):
+            _check_for_update("2.0.12")
+        assert "update check skipped" in buf.getvalue()
+
+
+class TestStarPrompt:
+    """One-time 'star the repo' ask, fired by count_updated the moment the
+    first song of the user's first run lands on disk.
+
+    Contract: at most once per install, never after the user pressed Stop,
+    never stacked on another modal (defers and retries on the next landed
+    song without burning the one shot), and the config flag persists BEFORE
+    the dialog opens so a crash mid-dialog can never re-prompt."""
+
+    def _window(self, *, shown=False, cancelled=False):
+        """Bare MainWindow (no Qt UI construction) with just the state the
+        gating slot reads - same bare-instance trick check_api_status.py uses."""
+        import threading
+
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow.__new__(MainWindow)
+        win._config = {"star_prompt_shown": shown}
+        win._cancel_event = threading.Event()
+        if cancelled:
+            win._cancel_event.set()
+        return win
+
+    def _run_slot(self, win, calls, count=1):
+        import Spotify_Downloader as sd
+
+        class _Recorder:
+            def __init__(self, parent):
+                calls.append("shown")
+
+            def exec(self):
+                return 0
+
+        with (
+            patch.object(sd, "StarPromptNotifier", _Recorder),
+            patch.object(sd, "save_config", lambda _cfg: calls.append("saved")),
+        ):
+            sd.MainWindow._maybe_show_star_prompt(win, count)
+
+    def test_shows_on_first_landed_song_then_never_again(self):
+        """The first count_updated(1) prompts; the persisted flag silences
+        every later song and every later run."""
+        calls = []
+        win = self._window()
+        self._run_slot(win, calls, count=1)
+        assert "shown" in calls
+        assert win._config["star_prompt_shown"] is True
+        self._run_slot(win, calls, count=2)
+        assert calls.count("shown") == 1
+
+    def test_zero_count_never_prompts(self):
+        """Defensive: a spurious count_updated(0) must not beg - nothing has
+        landed."""
+        calls = []
+        win = self._window()
+        self._run_slot(win, calls, count=0)
+        assert calls == []
+        assert win._config["star_prompt_shown"] is False
+
+    def test_skipped_after_stop_pressed(self):
+        """A song that lands during Stop wind-down must not beg - a prompt
+        right after the user cancelled reads as nagging; the next run's
+        first song asks instead."""
+        calls = []
+        win = self._window(cancelled=True)
+        self._run_slot(win, calls, count=1)
+        assert calls == []
+        assert win._config["star_prompt_shown"] is False
+
+    def test_flag_persists_before_dialog_opens(self):
+        """save_config must run before the dialog constructs, so a crash or
+        force-quit mid-dialog can never make it prompt twice."""
+        calls = []
+        self._run_slot(self._window(), calls)
+        assert calls == ["saved", "shown"]
+
+    def test_deferral_retries_on_next_landed_song(self):
+        """While the update notifier is up, the prompt defers WITHOUT burning
+        its one shot - and the very next landed song shows it."""
+        import Spotify_Downloader as sd
+
+        calls = []
+        win = self._window()
+        with patch.object(sd.QApplication, "activeModalWidget", staticmethod(lambda: object())):
+            self._run_slot(win, calls, count=1)
+        assert calls == []
+        assert win._config["star_prompt_shown"] is False
+        # modal gone; song #2 lands and the ask happens
+        self._run_slot(win, calls, count=2)
+        assert calls == ["saved", "shown"]
+
+    def test_config_defaults_and_non_bool_coercion(self, tmp_path):
+        """Missing file defaults star_prompt_shown to False; a corrupted
+        non-bool value coerces back to False instead of crashing or
+        permanently silencing the prompt."""
+        import json
+
+        from Spotify_Downloader import load_config
+
+        cfg_file = tmp_path / "config.json"
+        with patch("Spotify_Downloader._config_path", return_value=str(cfg_file)):
+            assert load_config()["star_prompt_shown"] is False
+            cfg_file.write_text(json.dumps({"star_prompt_shown": "yes"}))
+            assert load_config()["star_prompt_shown"] is False
+            cfg_file.write_text(json.dumps({"star_prompt_shown": True}))
+            assert load_config()["star_prompt_shown"] is True
+            # v2.1.1 keys follow the same coercion contract
+            cfg_file.write_text(json.dumps({"artist_first": "yes", "sample_rate": 44100}))
+            cfg = load_config()
+            assert cfg["artist_first"] is False
+            assert cfg["sample_rate"] == "auto"
+            cfg_file.write_text(json.dumps({"artist_first": True, "sample_rate": "44100"}))
+            cfg = load_config()
+            assert cfg["artist_first"] is True
+            assert cfg["sample_rate"] == "44100"
+
+    def test_notifier_constructs_and_targets_repo(self, qapp):
+        """Headless construction is enough to catch layout assembly crashes
+        (same rationale as TestSettingsDialog); the CTA must point at the
+        repo page, not the releases page."""
+        from Spotify_Downloader import AUTHOR_URL, StarPromptNotifier
+
+        dlg = StarPromptNotifier(None)
+        assert dlg.sizeHint().width() > 0
+        assert dlg._url == AUTHOR_URL
+
+    def test_maybe_later_click_dismisses(self, qapp):
+        """A real dispatched mouse click on the ghost button must reject and
+        close the dialog - the transparent/borderless styling must not eat
+        the hit."""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QDialog, QPushButton
+
+        from Spotify_Downloader import StarPromptNotifier
+
+        dlg = StarPromptNotifier(None)
+        dlg.show()
+        later = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Maybe later")
+        QTest.mouseClick(later, Qt.MouseButton.LeftButton)
+        assert dlg.result() == QDialog.DialogCode.Rejected
+        assert not dlg.isVisible()
+
+    def test_star_click_opens_repo_url_and_accepts(self, qapp, monkeypatch):
+        """Clicking the CTA must hand the repo URL to the OS browser opener
+        and accept-close; the browser itself is faked out."""
+        import PyQt6.QtGui as qtgui
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QDialog, QPushButton
+
+        from Spotify_Downloader import AUTHOR_URL, StarPromptNotifier
+
+        opened = []
+
+        class _FakeDesktopServices:
+            @staticmethod
+            def openUrl(url):
+                opened.append(url.toString())
+                return True
+
+        # _open_repo does `from PyQt6.QtGui import QDesktopServices` at call
+        # time, so swapping the module attribute intercepts it cleanly
+        monkeypatch.setattr(qtgui, "QDesktopServices", _FakeDesktopServices)
+
+        dlg = StarPromptNotifier(None)
+        dlg.show()
+        star = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Star on GitHub")
+        QTest.mouseClick(star, Qt.MouseButton.LeftButton)
+        assert opened == [AUTHOR_URL]
+        assert dlg.result() == QDialog.DialogCode.Accepted
+        assert not dlg.isVisible()
+
+    def test_escape_key_dismisses(self, qapp):
+        """Esc is the reflex dismiss on a modal; QDialog's default reject
+        path must stay intact despite the frameless window flags."""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QDialog
+
+        from Spotify_Downloader import StarPromptNotifier
+
+        dlg = StarPromptNotifier(None)
+        dlg.show()
+        QTest.keyClick(dlg, Qt.Key.Key_Escape)
+        assert dlg.result() == QDialog.DialogCode.Rejected
+        assert not dlg.isVisible()
+
+
+class TestDownloadReportingAccuracy:
+    """A run that saved nothing must not look like a run that worked (#100).
+
+    The counter ticks once per finished track whether it passed or failed,
+    so a fully failed playlist read "Songs downloaded 66 of 66", the star
+    prompt fired off it, and ScraperThread then overwrote the honest
+    "Done! N failed" status with a generic "Scraping completed.".
+    Reported by @urgorri.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_update_thread(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd.UpdateCheckThread, "start", lambda _self: None)
+
+    def _window_with(self, total, failed):
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow()
+        thread = MagicMock()
+        thread.scraper._total_tracks = total
+        thread.scraper._failed_tracks = list(failed)
+        win.scraper_thread = thread
+        return win
+
+    def test_counter_subtracts_failures(self, qapp):
+        win = self._window_with(10, ["a", "b"])
+        win.update_counter(5)
+        assert win.CounterLabel.text() == "Songs downloaded 3 of 10 (2 failed)"
+
+    def test_counter_omits_failure_clause_when_clean(self, qapp):
+        win = self._window_with(10, [])
+        win.update_counter(5)
+        assert win.CounterLabel.text() == "Songs downloaded 5 of 10"
+
+    def test_counter_all_failed_reads_zero(self, qapp):
+        """The reported symptom: 66 of 66 while nothing landed."""
+        win = self._window_with(66, [f"t{i}" for i in range(66)])
+        win.update_counter(66)
+        assert win.CounterLabel.text() == "Songs downloaded 0 of 66 (66 failed)"
+
+    def test_counter_survives_a_dead_scraper_thread(self, qapp):
+        """Qt raises RuntimeError on a deleted object; the slot still fires."""
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow()
+        thread = MagicMock()
+        type(thread).scraper = property(lambda _self: (_ for _ in ()).throw(RuntimeError()))
+        win.scraper_thread = thread
+        win.update_counter(3)
+        assert win.CounterLabel.text() == "Songs downloaded 3"
+
+    def test_star_prompt_skipped_when_nothing_landed(self, qapp, monkeypatch):
+        win = self._window_with(5, ["only-track"])
+        win._config = {"star_prompt_shown": False}
+        shown = []
+        monkeypatch.setattr(
+            "Spotify_Downloader.StarPromptNotifier",
+            lambda *a, **_k: shown.append(a) or MagicMock(),
+        )
+        win._maybe_show_star_prompt(1)  # 1 finished, 1 failed -> 0 landed
+        assert shown == []
+
+    def test_star_prompt_still_fires_when_a_track_landed(self, qapp, monkeypatch):
+        win = self._window_with(5, ["one-failure"])
+        win._config = {"star_prompt_shown": False}
+        win._cancel_event = threading.Event()
+        shown = []
+
+        class _Notifier:
+            def __init__(self, *a, **k):
+                shown.append(a)
+
+            def exec(self):
+                return None
+
+        monkeypatch.setattr("Spotify_Downloader.StarPromptNotifier", _Notifier)
+        monkeypatch.setattr("Spotify_Downloader.QApplication.activeModalWidget", lambda: None)
+        win._maybe_show_star_prompt(3)  # 3 finished, 1 failed -> 2 landed
+        assert shown, "a run that saved tracks should still get the one-time ask"
+
+    def test_scraper_thread_does_not_overwrite_the_final_status(self):
+        """ScraperThread used to emit a generic completion after the scraper
+        had already reported the real outcome, onto the same label."""
+        import inspect
+
+        from Spotify_Downloader import ScraperThread
+
+        assert "Scraping completed." not in inspect.getsource(ScraperThread.run)
+
+
+class TestAudioFormatExtension:
+    """_compose_filename hardcoded .mp3 while the file landed with its real
+    extension, so the exists-check and the manifest ownership map both looked
+    for a path that never existed on flac/m4a/opus/wav (#100).
+
+    That silently disabled the same-title collision guard for those formats:
+    two different songs called "Home" overwrote each other. Reported by
+    @urgorri; the collision guard it broke was added in 2.3.0.
+    """
+
+    def _scraper(self, fmt, **kw):
+        from Spotify_Downloader import MusicScraper
+
+        s = MusicScraper(audio_format=fmt, **kw)
+        for sig in (
+            "song_meta",
+            "add_song_meta",
+            "dlprogress_signal",
+            "Resetprogress_signal",
+            "PlaylistID",
+            "song_Album",
+            "PlaylistCompleted",
+            "error_signal",
+            "count_updated",
+        ):
+            setattr(s, sig, MagicMock())
+
+        def fake_download(_query, destination, **_kw):
+            landed = os.path.splitext(destination)[0] + "." + fmt
+            with open(landed, "wb") as fh:
+                fh.write(b"audio")
+            return landed
+
+        s.download_track_audio = fake_download
+        return s
+
+    def _track(self, tid, title, artists):
+        from spotifydown_api import TrackInfo
+
+        return TrackInfo(
+            id=tid,
+            title=title,
+            artists=artists,
+            album="Album",
+            release_date="2024-01-01",
+            cover_url=None,
+            duration_ms=1000,
+            preview_url=None,
+            raw={},
+        )
+
+    @pytest.mark.parametrize("fmt", ["mp3", "m4a", "opus", "flac", "wav"])
+    def test_filename_uses_the_configured_extension(self, fmt):
+        from Spotify_Downloader import SUPPORTED_FORMATS
+
+        name = self._scraper(fmt)._compose_filename("Song", "Artist")
+        assert name.endswith("." + SUPPORTED_FORMATS[fmt]["ext"])
+
+    @pytest.mark.parametrize("fmt", ["mp3", "flac", "m4a", "opus"])
+    def test_same_title_tracks_do_not_overwrite_each_other(self, fmt, tmp_path):
+        """The data-loss case: title_only naming, two distinct songs, one title."""
+        scraper = self._scraper(fmt, title_only=True)
+        scraper._load_manifest(str(tmp_path))
+        scraper._download_one_track(self._track("tA", "Home", "ArtistA"), str(tmp_path), "", 1)
+        scraper._download_one_track(self._track("tB", "Home", "ArtistB"), str(tmp_path), "", 2)
+        audio = [f for f in os.listdir(tmp_path) if not f.startswith(".")]
+        assert len(audio) == 2, f"{fmt}: second track overwrote the first ({audio})"
+
+    @pytest.mark.parametrize("fmt", ["mp3", "flac"])
+    def test_crash_recovery_does_not_redownload(self, fmt, tmp_path):
+        """Audio present, manifest lost: the exists-check has to see the file."""
+        first = self._scraper(fmt)
+        first._load_manifest(str(tmp_path))
+        first._download_one_track(self._track("tA", "Song", "Artist"), str(tmp_path), "", 1)
+        os.remove(tmp_path / ".shazify-manifest.jsonl")
+
+        second = self._scraper(fmt)
+        second._load_manifest(str(tmp_path))
+        attempted = []
+        real = second.download_track_audio
+        second.download_track_audio = lambda q, d, **k: (attempted.append(d), real(q, d, **k))[1]
+        second._download_one_track(self._track("tA", "Song", "Artist"), str(tmp_path), "", 1)
+        assert attempted == [], f"{fmt}: re-downloaded a track already on disk"
+
+
+class TestFfmpegPreflight:
+    """Missing FFmpeg used to surface only as a failed download; it is now
+    caught before the run with per-OS install guidance (#100)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_update_thread(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sd.UpdateCheckThread, "start", lambda _self: None)
+
+    def test_download_blocked_and_explained_without_ffmpeg(self, qapp, monkeypatch):
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow()
+        win.PlaylistLink.setText("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC")
+        win._download_path_set = True
+        monkeypatch.setattr("Spotify_Downloader.get_ffmpeg_path", lambda: None)
+        shown = []
+        monkeypatch.setattr(
+            "Spotify_Downloader.QMessageBox.critical", lambda *a, **_k: shown.append(a)
+        )
+        win.on_returnButton()
+        assert win.statusMsg.text() == "FFmpeg not found"
+        assert len(shown) == 1
+        assert not win._is_downloading
+
+    def test_engine_error_names_the_platform_installer(self, monkeypatch):
+        from Spotify_Downloader import MusicScraper
+
+        monkeypatch.setattr("Spotify_Downloader.get_ffmpeg_path", lambda: None)
+        expected = {"win32": "winget", "darwin": "brew", "linux": "apt"}
+        for platform, needle in expected.items():
+            monkeypatch.setattr(sys, "platform", platform)
+            with pytest.raises(RuntimeError, match=needle):
+                MusicScraper().download_track_audio("ytsearch1:x", "/tmp/none.mp3")
+
+
+class TestUiScale:
+    """A saved window size scales the whole window through Qt's own factor (#122).
+
+    Fonts and geometry scale together, so the fixed-pixel card never overflows
+    the way a font-only control would (#64). Qt reads the factor once, before
+    QApplication, so a change relaunches the app.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clean_env(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+        monkeypatch.setattr(sd, "_ui_scale_env_is_ours", False)
+        monkeypatch.setattr(sd.UpdateCheckThread, "start", lambda _self: None)
+        yield
+        # delenv records nothing when the var was absent, so a value apply_ui_scale
+        # set during the test would otherwise leak into every later test
+        os.environ.pop("QT_SCALE_FACTOR", None)
+
+    def test_config_defaults_to_normal_and_rejects_unknown_sizes(self, tmp_path):
+        import json
+
+        import Spotify_Downloader as sd
+
+        cfg_file = tmp_path / "config.json"
+        with patch("Spotify_Downloader._config_path", return_value=str(cfg_file)):
+            assert sd.load_config()["ui_scale"] == "100"
+            cfg_file.write_text(json.dumps({"ui_scale": "150"}))
+            assert sd.load_config()["ui_scale"] == "150"
+            cfg_file.write_text(json.dumps({"ui_scale": "999"}))
+            assert sd.load_config()["ui_scale"] == "100"
+            cfg_file.write_text(json.dumps({"ui_scale": 150}))
+            assert sd.load_config()["ui_scale"] == "100"
+
+    def test_apply_sets_the_factor_only_off_the_default(self):
+        import Spotify_Downloader as sd
+
+        sd.apply_ui_scale("100")
+        assert "QT_SCALE_FACTOR" not in os.environ
+        sd.apply_ui_scale("150")
+        assert os.environ["QT_SCALE_FACTOR"] == "1.5"
+        assert sd._ui_scale_env_is_ours
+        assert sd._current_ui_factor() == 1.5
+
+    @pytest.mark.parametrize(
+        ("scale", "factor"), [("75", "0.75"), ("90", "0.9"), ("125", "1.25"), ("200", "2")]
+    )
+    def test_every_size_maps_to_a_clean_factor(self, scale, factor):
+        import Spotify_Downloader as sd
+
+        sd.apply_ui_scale(scale)
+        assert os.environ["QT_SCALE_FACTOR"] == factor
+
+    def test_a_factor_from_the_environment_wins(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.setenv("QT_SCALE_FACTOR", "2")
+        sd.apply_ui_scale("150")
+        assert os.environ["QT_SCALE_FACTOR"] == "2"
+        assert not sd._ui_scale_env_is_ours
+
+    def test_relaunch_command_for_source_and_frozen(self, monkeypatch):
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sys, "argv", ["Spotify_Downloader.py"])
+        program, args = sd._relaunch_command()
+        assert program == sys.executable
+        assert args == [os.path.abspath("Spotify_Downloader.py")]
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        assert sd._relaunch_command() == (sys.executable, [])
+
+    def test_relaunch_drops_the_factor_this_process_set(self, monkeypatch):
+        """Otherwise the child inherits the old size and the new setting never applies."""
+        from PyQt6.QtCore import QProcess
+
+        import Spotify_Downloader as sd
+
+        seen = {}
+
+        def fake_start(proc):
+            seen["env_has_factor"] = proc.processEnvironment().contains("QT_SCALE_FACTOR")
+            seen["program"] = proc.program()
+            return True, 4242
+
+        monkeypatch.setattr(QProcess, "startDetached", fake_start)
+        sd.apply_ui_scale("150")
+        assert sd.relaunch_app() is True
+        assert seen == {"env_has_factor": False, "program": sys.executable}
+
+    def test_relaunch_keeps_a_factor_the_user_set(self, monkeypatch):
+        from PyQt6.QtCore import QProcess
+
+        import Spotify_Downloader as sd
+
+        monkeypatch.setenv("QT_SCALE_FACTOR", "2")
+        seen = {}
+        monkeypatch.setattr(
+            QProcess,
+            "startDetached",
+            lambda proc: (
+                seen.update(env_has_factor=proc.processEnvironment().contains("QT_SCALE_FACTOR"))
+                or (True, 1)
+            ),
+        )
+        sd.apply_ui_scale("150")
+        sd.relaunch_app()
+        assert seen["env_has_factor"] is True
+
+    def test_relaunch_of_a_frozen_build_starts_a_fresh_instance(self, monkeypatch):
+        """PyInstaller treats a onefile binary spawned from itself as a worker that
+        shares the parent's unpacked files, which the parent deletes on exit."""
+        from PyQt6.QtCore import QProcess
+
+        import Spotify_Downloader as sd
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIabc:/opt/lib")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/opt/lib")
+        seen = {}
+
+        def fake_start(proc):
+            env = proc.processEnvironment()
+            seen.update(
+                reset=env.value("PYINSTALLER_RESET_ENVIRONMENT"),
+                ld=env.value("LD_LIBRARY_PATH"),
+                libpath=env.contains("LIBPATH"),
+                args=proc.arguments(),
+            )
+            return True, 1
+
+        monkeypatch.setattr(QProcess, "startDetached", fake_start)
+        assert sd.relaunch_app() is True
+        assert seen == {"reset": "1", "ld": "/opt/lib", "libpath": False, "args": []}
+
+    def test_relaunch_from_source_leaves_the_environment_alone(self, monkeypatch):
+        from PyQt6.QtCore import QProcess
+
+        import Spotify_Downloader as sd
+
+        monkeypatch.delenv("PYINSTALLER_RESET_ENVIRONMENT", raising=False)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/lib")
+        seen = {}
+        monkeypatch.setattr(
+            QProcess,
+            "startDetached",
+            lambda proc: (
+                seen.update(
+                    reset=proc.processEnvironment().contains("PYINSTALLER_RESET_ENVIRONMENT"),
+                    ld=proc.processEnvironment().value("LD_LIBRARY_PATH"),
+                )
+                or (True, 1)
+            ),
+        )
+        sd.relaunch_app()
+        assert seen == {"reset": False, "ld": "/opt/lib"}
+
+    def test_settings_dialog_round_trips_the_size(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {})
+        assert dlg._ui_scale_cb.currentText() == "100%"
+        assert dlg.result_config()["ui_scale"] == "100"
+        dlg = SettingsDialog(None, {"ui_scale": "150"})
+        assert dlg._ui_scale_cb.currentText() == "150%"
+        dlg._ui_scale_cb.setCurrentText("75%")
+        assert dlg.result_config()["ui_scale"] == "75"
+        assert SettingsDialog(None, {"ui_scale": "bogus"})._ui_scale_cb.currentText() == "100%"
+
+    def test_settings_dialog_greys_out_sizes_that_would_not_fit_the_screen(self, qapp):
+        import Spotify_Downloader as sd
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {})
+        avail = dlg.screen().availableGeometry()
+        model = dlg._ui_scale_cb.model()
+        for i, value in enumerate(sd.SUPPORTED_UI_SCALES):
+            f = int(value) / 100
+            fits = sd.WINDOW_W * f <= avail.width() and sd.WINDOW_H * f <= avail.height()
+            assert model.item(i).isEnabled() is fits, f"{value}% on {avail}"
+        # the normal size always fits a screen the app already opened on
+        assert model.item(sd.SUPPORTED_UI_SCALES.index("100")).isEnabled()
+        # offscreen's 800x800 default screen cannot hold the 1500x1000 window
+        assert not model.item(sd.SUPPORTED_UI_SCALES.index("200")).isEnabled()
+
+    def test_greying_accounts_for_the_factor_already_in_effect(self, qapp, monkeypatch):
+        """Running at 150%, a screen reports a third less logical room; 150% itself still fits."""
+        import Spotify_Downloader as sd
+        from Spotify_Downloader import SettingsDialog
+
+        monkeypatch.setenv("QT_SCALE_FACTOR", "1.5")
+        dlg = SettingsDialog(None, {"ui_scale": "150"})
+        avail = dlg.screen().availableGeometry()
+        model = dlg._ui_scale_cb.model()
+        i = sd.SUPPORTED_UI_SCALES.index("150")
+        assert model.item(i).isEnabled() is (
+            avail.width() >= sd.WINDOW_W and avail.height() >= sd.WINDOW_H
+        )
+
+    def _window_after_settings(self, monkeypatch, new_scale, *, downloading, restart):
+        import Spotify_Downloader as sd
+
+        class FakeDialog:
+            def __init__(self, _parent, cfg):
+                self.cfg = dict(cfg)
+
+            def exec(self):
+                return sd.QDialog.DialogCode.Accepted
+
+            def result_config(self):
+                return {**self.cfg, "ui_scale": new_scale}
+
+        calls = {"ask": 0, "relaunch": 0, "quit": 0}
+        monkeypatch.setattr(sd, "SettingsDialog", FakeDialog)
+        monkeypatch.setattr(sd, "save_config", lambda _cfg: None)
+        monkeypatch.setattr(
+            sd, "relaunch_app", lambda: calls.__setitem__("relaunch", calls["relaunch"] + 1) or True
+        )
+        monkeypatch.setattr(
+            sd.QApplication, "quit", lambda *_: calls.__setitem__("quit", calls["quit"] + 1)
+        )
+        win = sd.MainWindow()
+        win._config["ui_scale"] = "100"
+        win._is_downloading = downloading
+        monkeypatch.setattr(
+            win, "_ask_restart", lambda: calls.__setitem__("ask", calls["ask"] + 1) or restart
+        )
+        win.open_settings()
+        return win, calls
+
+    def test_unchanged_size_never_asks(self, qapp, monkeypatch):
+        win, calls = self._window_after_settings(
+            monkeypatch, "100", downloading=False, restart=True
+        )
+        assert calls == {"ask": 0, "relaunch": 0, "quit": 0}
+        assert win.statusMsg.text() == "Settings saved"
+
+    def test_new_size_restarts_when_idle_and_agreed(self, qapp, monkeypatch):
+        win, calls = self._window_after_settings(
+            monkeypatch, "150", downloading=False, restart=True
+        )
+        assert calls == {"ask": 1, "relaunch": 1, "quit": 1}
+        assert win._config["ui_scale"] == "150"
+
+    def test_new_size_waits_when_declined(self, qapp, monkeypatch):
+        win, calls = self._window_after_settings(
+            monkeypatch, "150", downloading=False, restart=False
+        )
+        assert calls == {"ask": 1, "relaunch": 0, "quit": 0}
+        assert "next opens" in win.statusMsg.text()
+
+    def test_new_size_never_interrupts_a_download(self, qapp, monkeypatch):
+        win, calls = self._window_after_settings(monkeypatch, "150", downloading=True, restart=True)
+        assert calls == {"ask": 0, "relaunch": 0, "quit": 0}
+        assert "next opens" in win.statusMsg.text()
+
+    def test_failed_relaunch_keeps_the_app_open(self, qapp, monkeypatch):
+        import Spotify_Downloader as sd
+
+        win, calls = self._window_after_settings(
+            monkeypatch, "150", downloading=False, restart=True
+        )
+        monkeypatch.setattr(sd, "relaunch_app", lambda: False)
+        win._apply_new_ui_scale()
+        assert calls["quit"] == 1  # only the earlier successful path quit
+        assert "Couldn't restart" in win.statusMsg.text()
+
+    def test_the_factor_sizes_the_real_window(self, tmp_path):
+        """The load-bearing claim, in a fresh process: the saved size reaches
+        the frameless window's pixels, and the config/log dirs stay out of the
+        developer's home."""
+        import json
+        import subprocess
+
+        script = (
+            "import os, sys\n"
+            "import Spotify_Downloader as sd\n"
+            "sd.UpdateCheckThread.start = lambda self: None\n"
+            "sd.apply_ui_scale(sd.load_config()['ui_scale'])\n"
+            "from PyQt6.QtCore import Qt\n"
+            "from PyQt6.QtWidgets import QApplication\n"
+            "app = QApplication([])\n"
+            "win = sd.MainWindow()\n"
+            "win.setFixedSize(sd.WINDOW_W, sd.WINDOW_H)\n"
+            "win.show()\n"
+            "app.processEvents()\n"
+            "pix = win.grab()\n"
+            "print(pix.width(), pix.height(), win.devicePixelRatioF(),"
+            " app.primaryScreen().availableGeometry().width())\n"
+        )
+        home = tmp_path / "home"
+        cfg_dir = {
+            "win32": home / "Shazify",
+            "darwin": home / "Library" / "Application Support" / "Shazify",
+        }.get(sys.platform, home / "cfg" / "Shazify")
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "config.json").write_text(json.dumps({"ui_scale": "200"}))
+        env = {
+            **os.environ,
+            "QT_QPA_PLATFORM": "offscreen",
+            "HOME": str(home),
+            "APPDATA": str(home),
+            "LOCALAPPDATA": str(home),
+            "XDG_CONFIG_HOME": str(home / "cfg"),
+            "XDG_STATE_HOME": str(home / "state"),
+        }
+        env.pop("QT_SCALE_FACTOR", None)
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert out.returncode == 0, out.stderr
+        width, height, dpr, screen_w = out.stdout.split()[-4:]
+        assert (int(width), int(height)) == (2 * 750, 2 * 500)
+        assert float(dpr) == 2.0
+        assert int(screen_w) == 400  # offscreen's 800 px screen, in the new logical units

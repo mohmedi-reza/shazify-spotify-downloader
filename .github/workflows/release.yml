@@ -1,0 +1,615 @@
+# =============================================================================
+# Shazify Release Pipeline
+# =============================================================================
+# Orchestrates platform builds (Win/Linux/macOS) via the reusable
+# release-build.yml workflow (which builds AND attests each binary - that
+# split is what makes the provenance SLSA Build L3 instead of L2), generates
+# a CycloneDX SBOM, attaches SBOM + source-tarball attestations
+# (sigstore-signed via the runner's OIDC identity, verifiable with
+# `gh attestation verify`), uploads everything to a GitHub Release, and
+# auto-bumps the Homebrew cask.
+#
+# Triggered manually via workflow_dispatch with a tag input (e.g. v2.0.8).
+# The tag must already exist (created via `git tag -a vX.Y.Z && git push --tags`)
+# and a DRAFT release must already exist for that tag (created via
+# `gh release create vX.Y.Z --draft --notes-file <file>`); this workflow
+# uploads assets + attestations to it and publishes it at the end.
+# Draft-first matters: it keeps the release invisible until assets are
+# attached, and it is the flow that stays compatible if/when immutable
+# releases are enabled on the repo (assets lock at publish time).
+# Full runbook: RELEASING.md.
+#
+# Pass dry_run=true to test the pipeline end-to-end on a throwaway tag without
+# touching main (skips the cask-update job entirely, keeps the release draft).
+#
+# FFmpeg version pins + bump procedure live in release-build.yml.
+# =============================================================================
+
+name: Build Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload assets to (e.g., v2.0.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry-run: skip Homebrew cask update + keep the release as draft"
+        required: false
+        type: boolean
+        default: false
+
+# Lock per-tag so two real releases on different tags can run independently,
+# but a re-dispatch on the same tag still serializes (or cancels if you want
+# the latest). The pre-existing branch-scoped group was over-broad.
+concurrency:
+  group: release-${{ github.event.inputs.tag }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the lock and the gate script at the tag
+    steps:
+      - name: Validate tag input
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          # Strict semver allowlist, enforced BEFORE any build minutes are
+          # spent and before the tag string reaches git/gh CLI invocations
+          # downstream (rules out option-injection shapes like `-foo`).
+          # Pre-release/build suffix must start with an alphanumeric (rules
+          # out v1.0.0--bad and similar typos) and only one of -<pre-release>
+          # or +<build> is allowed (matching the strict SemVer 2.0.0 grammar
+          # minus simultaneous pre-release+build).
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*|\+[a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]]; then
+            echo "Invalid tag format: '$TAG' (expected vX.Y.Z[-prerelease] or vX.Y.Z[+build])"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag }}
+          persist-credentials: false
+          sparse-checkout: |
+            requirements-build.txt
+            scripts/check_engine_freshness.py
+          sparse-checkout-cone-mode: false
+
+      - name: Refuse a stale yt-dlp
+        # A binary can't update its own engine and YouTube breaks old ones, so
+        # a release on a stale pin ships broken downloads (v2.7.0 did, #131).
+        # Fails before any build minutes are spent; the message has the fix.
+        run: python3 scripts/check_engine_freshness.py
+
+  build:
+    name: Build
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-latest
+            asset: Shazify-Windows.exe
+          - platform: linux
+            # pinned, not -latest: the binary needs at least the build host's
+            # glibc, so a newer image would drop every distro older than it
+            runner: ubuntu-24.04
+            asset: Shazify-Linux
+          - platform: macos
+            runner: macos-15
+            asset: Shazify-macOS.zip
+          # Intel Macs cannot run arm64 binaries (Rosetta translates one way,
+          # x86_64 -> arm64), so Intel gets its own native build (#79).
+          # macos-15-intel is GitHub's final x86_64 image (retires Aug 2027,
+          # https://github.com/actions/runner-images/issues/13045); Intel
+          # support sunsets with it.
+          - platform: macos
+            runner: macos-15-intel
+            asset: Shazify-macOS-Intel.zip
+            artifact_name: macos-intel-build
+    permissions:
+      contents: read
+      id-token: write       # forwarded to release-build.yml for sigstore signing
+      attestations: write   # forwarded to release-build.yml for provenance writes
+    uses: ./.github/workflows/release-build.yml
+    with:
+      tag: ${{ github.event.inputs.tag }}
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      asset: ${{ matrix.asset }}
+      artifact_name: ${{ matrix.artifact_name || '' }}
+
+  upload-release:
+    name: Upload to Release
+    runs-on: ubuntu-latest
+    needs: [build]
+    timeout-minutes: 15
+    permissions:
+      contents: write       # upload assets + publish the draft
+      id-token: write       # request OIDC token for sigstore signing
+      attestations: write   # write SBOM + source attestations
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository at the release tag
+        # Needed both for syft (req.txt + source tree) and for the source
+        # tarball we attest below. Pinning to the tag is what makes the
+        # source tarball deterministic per release.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag }}
+          persist-credentials: false
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ./artifacts
+
+      - name: Pre-upload sanity check
+        run: |
+          set -euo pipefail
+          fail=0
+          # 1. All four binaries present and >50MB, each with its sigstore
+          #    bundle staged by release-build.yml.
+          for f in artifacts/windows-build/Shazify-Windows.exe \
+                   artifacts/windows-build/Shazify-Windows-CLI.exe \
+                   artifacts/linux-build/Shazify-Linux \
+                   artifacts/macos-build/Shazify-macOS.zip \
+                   artifacts/macos-intel-build/Shazify-macOS-Intel.zip; do
+            if [ ! -f "$f" ]; then
+              echo "MISSING: $f"
+              fail=1
+              continue
+            fi
+            size=$(stat -c %s "$f")
+            if [ "$size" -lt 52428800 ]; then
+              echo "TOO SMALL: $f is $((size / 1048576)) MB"
+              fail=1
+            fi
+            if [ ! -f "$f.sigstore.json" ]; then
+              echo "MISSING ATTESTATION BUNDLE: $f.sigstore.json"
+              fail=1
+            fi
+            echo "OK: $f ($((size / 1048576)) MB)"
+          done
+          # 2. Format checks.
+          for w in Shazify-Windows.exe Shazify-Windows-CLI.exe; do
+            file "artifacts/windows-build/$w" | grep -E 'PE32|MS-DOS executable|PE executable' >/dev/null \
+              || { echo "$w is not PE format"; fail=1; }
+          done
+          file artifacts/linux-build/Shazify-Linux | grep -E 'ELF' >/dev/null \
+            || { echo "Linux binary is not ELF"; fail=1; }
+          # 3. Both macOS zips contain the .app and bundled FFmpeg.
+          for mz in artifacts/macos-build/Shazify-macOS.zip \
+                    artifacts/macos-intel-build/Shazify-macOS-Intel.zip; do
+            unzip -l "$mz" | grep -q 'Shazify.app/' \
+              || { echo "$mz missing Shazify.app"; fail=1; }
+            unzip -l "$mz" | grep -qiE 'ffmpeg' \
+              || { echo "$mz missing FFmpeg"; fail=1; }
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "Pre-upload sanity check FAILED"
+            exit 1
+          fi
+          echo "All artifacts verified"
+
+      - name: Generate SBOM (CycloneDX, scoped to delivered artifacts)
+        # syft scans the artifacts directory (the actual zips/binaries about
+        # to be uploaded), not the source tree. This means the SBOM describes
+        # what users will install, not just what's in req.txt. PyInstaller
+        # bundles are opaque to most cataloguers so the SBOM is intentionally
+        # shallow, but it is bound by digest to the binaries via the
+        # attest-sbom step below, so a tampered or unrelated SBOM cannot pass
+        # `gh attestation verify`.
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: "./artifacts"
+          format: cyclonedx-json
+          output-file: shazify-sbom.cdx.json
+          upload-release-assets: false
+
+      - name: Scan the dependency lock and the SBOM for known CVEs (osv-scanner)
+        # Refuses to ship a release with a known vulnerability in anything
+        # the binaries are built from. The lock is what carries that: syft
+        # can't see inside a PyInstaller bundle, so the SBOM lists only the
+        # binaries and on its own this scan passed whatever was pinned.
+        # Fails closed until the pin is bumped or waived by a change here.
+        # The action subpath is required because the repo root action.yml
+        # is metadata-only; the runnable Docker action lives in the subdir.
+        # ref: https://google.github.io/osv-scanner/
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            scan
+            source
+            --lockfile=requirements.txt:./requirements-build.txt
+            --sbom=./shazify-sbom.cdx.json
+
+      - name: Attest SBOM
+        id: attest-sbom
+        # Sigstore-signed attestation binding each binary's digest to the
+        # SBOM digest. This is the in-toto "SBOM" predicate (the "provenance"
+        # predicate is produced per-binary inside release-build.yml), so
+        # consumers can ask the supply-chain question "what's IN this
+        # binary?" against the same chain of trust as "where did this binary
+        # come from?".
+        # Using actions/attest directly with a CycloneDX predicate-type
+        # because actions/attest-sbom is now a deprecated wrapper.
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ./artifacts/windows-build/Shazify-Windows.exe
+            ./artifacts/windows-build/Shazify-Windows-CLI.exe
+            ./artifacts/linux-build/Shazify-Linux
+            ./artifacts/macos-build/Shazify-macOS.zip
+            ./artifacts/macos-intel-build/Shazify-macOS-Intel.zip
+          predicate-type: "https://cyclonedx.org/bom/v1.5"
+          predicate-path: ./shazify-sbom.cdx.json
+
+      - name: Build + attest source tarball
+        # Deterministic source tarball at the release commit. Lets consumers
+        # ask "what source actually corresponds to this binary?" without
+        # trusting GitHub's rendered "Source code (zip)" autoreleases (which
+        # have no provenance attestation and can be regenerated server-side).
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          git archive --format=tar.gz \
+            --prefix="shazify-${TAG}/" \
+            -o "shazify-${TAG}-source.tar.gz" \
+            "$TAG"
+          ls -la "shazify-${TAG}-source.tar.gz"
+
+      - name: Attest source tarball
+        id: attest-source
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ./shazify-${{ github.event.inputs.tag }}-source.tar.gz
+
+      - name: Generate checksums manifest
+        # SHA256 of every release asset, in the standard `<hash>  <name>`
+        # format that `sha256sum -c checksums.txt` consumes. Pinned to a
+        # stable filename so users can script verification without parsing
+        # release JSON.
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          {
+            sha256sum \
+              artifacts/windows-build/Shazify-Windows.exe \
+              artifacts/windows-build/Shazify-Windows.exe.sigstore.json \
+              artifacts/windows-build/Shazify-Windows-CLI.exe \
+              artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json \
+              artifacts/linux-build/Shazify-Linux \
+              artifacts/linux-build/Shazify-Linux.sigstore.json \
+              artifacts/macos-build/Shazify-macOS.zip \
+              artifacts/macos-build/Shazify-macOS.zip.sigstore.json \
+              artifacts/macos-intel-build/Shazify-macOS-Intel.zip \
+              artifacts/macos-intel-build/Shazify-macOS-Intel.zip.sigstore.json \
+              shazify-sbom.cdx.json \
+              "shazify-${TAG}-source.tar.gz" \
+              | sed -E 's|artifacts/[^/]+/||'
+          } > checksums.txt
+          echo "--- checksums.txt ---"
+          cat checksums.txt
+
+      - name: Delete any pre-existing release assets (idempotency)
+        # softprops/action-gh-release uploads without overwriting; if this job
+        # is re-run after a partial failure (e.g. attestation step crashed),
+        # stale artifact bytes from the first attempt would persist alongside
+        # fresh ones. Delete-then-upload makes the job exactly idempotent.
+        # `|| true` because 404 is the normal case on the first run.
+        # (Once a release is published with immutable releases enabled, this
+        # whole job can no longer touch it - fixes ship as a new patch tag.)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          for asset in \
+              Shazify-Windows.exe \
+              Shazify-Windows.exe.sigstore.json \
+              Shazify-Windows-CLI.exe \
+              Shazify-Windows-CLI.exe.sigstore.json \
+              Shazify-Linux \
+              Shazify-Linux.sigstore.json \
+              Shazify-macOS.zip \
+              Shazify-macOS.zip.sigstore.json \
+              Shazify-macOS-Intel.zip \
+              Shazify-macOS-Intel.zip.sigstore.json \
+              shazify-sbom.cdx.json \
+              "shazify-${TAG}-source.tar.gz" \
+              checksums.txt; do
+            gh release delete-asset "$TAG" "$asset" \
+              --repo "${{ github.repository }}" \
+              --yes 2>/dev/null || true
+          done
+
+      - name: Upload assets to release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ github.event.inputs.tag }}
+          # If dry_run, keep the release as a draft so it isn't user-visible.
+          draft: ${{ inputs.dry_run }}
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/windows-build/Shazify-Windows.exe
+            artifacts/windows-build/Shazify-Windows.exe.sigstore.json
+            artifacts/windows-build/Shazify-Windows-CLI.exe
+            artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json
+            artifacts/linux-build/Shazify-Linux
+            artifacts/linux-build/Shazify-Linux.sigstore.json
+            artifacts/macos-build/Shazify-macOS.zip
+            artifacts/macos-build/Shazify-macOS.zip.sigstore.json
+            artifacts/macos-intel-build/Shazify-macOS-Intel.zip
+            artifacts/macos-intel-build/Shazify-macOS-Intel.zip.sigstore.json
+            shazify-sbom.cdx.json
+            shazify-${{ github.event.inputs.tag }}-source.tar.gz
+            checksums.txt
+
+      - name: Append run-specific attestation URLs to release notes
+        # release-build.yml stages each binary's attestation URL in a
+        # <asset>.attestation-url.txt file inside its artifact; the SBOM and
+        # source attest steps above emit theirs as step outputs. We splice
+        # all five into the release body so users get clickable links
+        # straight from the release page (the API-driven `gh attestation
+        # verify` flow is also documented in the static body, but the
+        # per-run URLs are the most discoverable path). The block is
+        # delimited by an HTML comment marker so a re-run replaces it cleanly
+        # instead of accreting copies.
+        # Skipped on dry-run so we don't litter a draft release with these.
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+          SBOM_URL: ${{ steps.attest-sbom.outputs.attestation-url }}
+          SRC_URL: ${{ steps.attest-source.outputs.attestation-url }}
+        run: |
+          set -euo pipefail
+          WIN_URL="$(cat artifacts/windows-build/Shazify-Windows.exe.attestation-url.txt)"
+          WIN_CLI_URL="$(cat artifacts/windows-build/Shazify-Windows-CLI.exe.attestation-url.txt)"
+          LINUX_URL="$(cat artifacts/linux-build/Shazify-Linux.attestation-url.txt)"
+          MAC_URL="$(cat artifacts/macos-build/Shazify-macOS.zip.attestation-url.txt)"
+          MAC_INTEL_URL="$(cat artifacts/macos-intel-build/Shazify-macOS-Intel.zip.attestation-url.txt)"
+          export WIN_URL WIN_CLI_URL LINUX_URL MAC_URL MAC_INTEL_URL
+          gh release view "$TAG" --json body --jq '.body' > /tmp/current-body.md
+          python3 - <<'PYEOF' > /tmp/new-body.md
+          import os, re
+          body = open('/tmp/current-body.md').read()
+          marker = '<!-- attestations-from-this-build -->'
+          end_marker = '<!-- /attestations-from-this-build -->'
+          new_section = (
+              f'\n\n{marker}\n'
+              '\n## attestations from this build\n\n'
+              'direct links to each attestation generated by the workflow run that produced these binaries (sigstore-signed, public-good rekor log entry, SLSA build L3 via the release-build.yml reusable workflow):\n\n'
+              f'- [build provenance: Shazify-Windows.exe]({os.environ["WIN_URL"]})\n'
+              f'- [build provenance: Shazify-Windows-CLI.exe]({os.environ["WIN_CLI_URL"]})\n'
+              f'- [build provenance: Shazify-Linux]({os.environ["LINUX_URL"]})\n'
+              f'- [build provenance: Shazify-macOS.zip]({os.environ["MAC_URL"]})\n'
+              f'- [build provenance: Shazify-macOS-Intel.zip]({os.environ["MAC_INTEL_URL"]})\n'
+              f'- [sbom attestation for the binaries]({os.environ["SBOM_URL"]})\n'
+              f'- [build provenance for the source tarball]({os.environ["SRC_URL"]})\n\n'
+              'the `*.sigstore.json` assets attached above are the same attestations as offline-verifiable bundles. these get auto-refreshed on every release re-build, so the links above always correspond to the binaries currently attached to this release.\n'
+              f'{end_marker}'
+          )
+          # Strip prior marker block (idempotent)
+          body = re.sub(
+              re.escape(marker) + r'.*?' + re.escape(end_marker),
+              '',
+              body,
+              flags=re.DOTALL,
+          ).rstrip()
+          print(body + new_section)
+          PYEOF
+          gh release edit "$TAG" --notes-file /tmp/new-body.md
+          rm -f /tmp/current-body.md /tmp/new-body.md
+
+      - name: Workflow summary
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "## ${TAG} release - summary"
+            echo ""
+            if [ "$DRY" = "true" ]; then
+              echo "**DRY-RUN**: release marked as draft, Homebrew cask job skipped."
+              echo ""
+            fi
+            echo "### Assets uploaded"
+            echo ""
+            echo '```'
+            cat checksums.txt
+            echo '```'
+            echo ""
+            echo "### Attestations published"
+            echo ""
+            echo "Verify any binary against this release:"
+            echo ""
+            echo '```bash'
+            echo "gh attestation verify Shazify-Linux \\"
+            echo "  --repo ${{ github.repository }} \\"
+            echo "  --signer-workflow ${{ github.repository }}/.github/workflows/release-build.yml"
+            echo '```'
+            echo ""
+            echo "Predicate types signed (Sigstore via runner OIDC, Rekor log entry):"
+            echo "- \`https://slsa.dev/provenance/v1\` - build provenance for each binary (SLSA Build L3, signed by release-build.yml) + the source tarball"
+            echo "- \`https://cyclonedx.org/bom\` - SBOM attestation binding each binary to the SBOM"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  update-homebrew:
+    name: Update Homebrew Cask
+    runs-on: ubuntu-latest
+    needs: [upload-release]
+    timeout-minutes: 10
+    # Skipped entirely on dry-run so the test never touches main.
+    if: ${{ inputs.dry_run != true }}
+    permissions:
+      contents: write
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Validate tag input
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          # Re-validated here (not just in the validate job) because this job
+          # writes to main; defense in depth costs three lines.
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*|\+[a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]]; then
+            echo "Invalid tag format: '$TAG' (expected vX.Y.Z[-prerelease] or vX.Y.Z[+build])"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        # persist-credentials stays ON for this checkout only: the final step
+        # pushes the cask bump to main with the workflow token.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 # zizmor: ignore[artipacked]
+        with:
+          ref: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch macOS assets + compute SHA256s
+        id: get-sha
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          # Poll for the assets to be available. softprops finishes uploading
+          # before this job starts, but GitHub's release API is eventually
+          # consistent; first call after upload can 404. ~60s budget each.
+          for pattern in "Shazify-macOS.zip" "Shazify-macOS-Intel.zip"; do
+            for i in $(seq 1 12); do
+              if gh release download "$TAG" \
+                   --repo "${{ github.repository }}" \
+                   --pattern "$pattern" \
+                   --dir /tmp \
+                   --clobber 2>/dev/null; then
+                break
+              fi
+              echo "Attempt $i: $pattern not yet available, waiting 5s"
+              sleep 5
+            done
+            test -f "/tmp/$pattern" || { echo "$pattern never appeared after 60s"; exit 1; }
+          done
+          SHA_ARM=$(sha256sum /tmp/Shazify-macOS.zip | cut -d' ' -f1)
+          SHA_INTEL=$(sha256sum /tmp/Shazify-macOS-Intel.zip | cut -d' ' -f1)
+          echo "sha_arm=$SHA_ARM" >> "$GITHUB_OUTPUT"
+          echo "sha_intel=$SHA_INTEL" >> "$GITHUB_OUTPUT"
+          echo "arm: $SHA_ARM"
+          echo "intel: $SHA_INTEL"
+
+      - name: Update cask file (python, line-anchored regex)
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+          SHA_ARM: ${{ steps.get-sha.outputs.sha_arm }}
+          SHA_INTEL: ${{ steps.get-sha.outputs.sha_intel }}
+        run: |
+          # Python instead of sed -i: strict input validation, line-anchored
+          # regex (so a commented `# version "x.y.z"` example never gets
+          # rewritten), exact-once substitution, fails closed if either
+          # substitution didn't fire. Belt-and-suspenders versus the
+          # silent-fail modes the earlier sed implementation had.
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TAG"]
+          sha_arm = os.environ["SHA_ARM"]
+          sha_intel = os.environ["SHA_INTEL"]
+          version = tag.lstrip("v")
+
+          for name, sha in (("arm", sha_arm), ("intel", sha_intel)):
+              if not re.fullmatch(r"[a-f0-9]{64}", sha):
+                  sys.exit(f"Invalid {name} SHA256: {sha!r}")
+          # Mirror the bash semver allowlist above.
+          if not re.fullmatch(
+              r"\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*|\+[a-zA-Z0-9][a-zA-Z0-9.-]*)?",
+              version,
+          ):
+              sys.exit(f"Invalid version: {version!r}")
+
+          path = "Casks/shazify.rb"
+          with open(path) as f:
+              original = f.read()
+          updated = original
+
+          # Line-anchored so commented example lines never match.
+          updated, n_version = re.subn(
+              r'^(\s*)version "[^"]*"',
+              rf'\1version "{version}"',
+              updated,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_version != 1:
+              sys.exit("Could not find a top-level `version` line to update")
+
+          # Arch-keyed sha256 stanza (v2.1.1+, one line, both archs).
+          updated, n_sha = re.subn(
+              r'^(\s*)sha256 arm:\s*"[^"]*", intel:\s*"[^"]*"',
+              rf'\1sha256 arm:   "{sha_arm}",\n\1       intel: "{sha_intel}"',
+              updated,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if n_sha != 1:
+              # Second form: the same stanza already split across two lines
+              # (the shape this very script writes).
+              updated, n_sha = re.subn(
+                  r'^(\s*)sha256 arm:\s*"[^"]*",\n\s*intel:\s*"[^"]*"',
+                  rf'\1sha256 arm:   "{sha_arm}",\n\1       intel: "{sha_intel}"',
+                  updated,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+          if n_sha != 1:
+              sys.exit("Could not find the arch-keyed sha256 stanza to update")
+
+          if updated == original:
+              sys.exit("Cask file unchanged after substitution; aborting")
+
+          with open(path, "w") as f:
+              f.write(updated)
+          PYEOF
+          echo "Cask updated:"
+          head -14 Casks/shazify.rb
+
+      - name: Commit and push
+        env:
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Casks/shazify.rb
+          if git diff --cached --quiet; then
+            echo "No cask changes to commit (already at $TAG)"
+            exit 0
+          fi
+          git commit -m "chore(homebrew): auto-update cask to $TAG"
+          # If branch protection is later added requiring PR review for main,
+          # this push will 403. Surface a clear message instead of just a stack.
+          if ! git push origin main; then
+            echo "::error::git push origin main failed."
+            echo "::error::If branch protection now requires reviews on main,"
+            echo "::error::either allow github-actions[bot] to push, or change"
+            echo "::error::this step to open a PR via 'gh pr create'."
+            exit 1
+          fi
