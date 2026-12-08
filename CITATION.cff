@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you reference this project, please cite it as below."
+title: "Shazify (Spotify Downloader)"
+type: software
+authors:
+  - family-names: Mohmedi
+    given-names: Reza
+repository-code: "https://github.com/mohmedi-reza/shazify-spotify-downloader"
+url: "https://github.com/mohmedi-reza/shazify-spotify-downloader"
+abstract: "Educational project: Spotify playlist downloader with a PyQt6 desktop app, Flask backend, and Next.js web client."
+keywords:
+  - spotify
+  - music
+  - pyqt6
+  - python
+  - shazify
+license-url: "https://github.com/mohmedi-reza/shazify-spotify-downloader/blob/main/LICENSE"

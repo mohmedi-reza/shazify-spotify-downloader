@@ -1,0 +1,30 @@
+# default owner for everything
+* @mohmedi-reza
+
+# desktop app
+/Spotify_Downloader.py @mohmedi-reza
+/Template.py @mohmedi-reza
+/sunnify_ui.py @mohmedi-reza
+
+# core providers
+/spotifydown_api.py @mohmedi-reza
+
+# scripts
+/scripts/ @mohmedi-reza
+
+# web app - backend
+/web-app/sunnify-backend/ @mohmedi-reza
+
+# web app - frontend
+/web-app/sunnify-webclient/ @mohmedi-reza
+/web-app/sunnify-webclient/components/ @mohmedi-reza
+/web-app/sunnify-webclient/app/ @mohmedi-reza
+/web-app/sunnify-webclient/lib/ @mohmedi-reza
+
+# github config
+/.github/ @mohmedi-reza
+
+# documentation
+/README.md @mohmedi-reza
+/CONTRIBUTING.md @mohmedi-reza
+/SECURITY.md @mohmedi-reza
