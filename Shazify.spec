@@ -143,6 +143,7 @@ if is_mac:
             'CFBundleDisplayName': 'Shazify',
             'CFBundleGetInfoString': 'Spotify Playlist Downloader',
             'CFBundleIdentifier': 'com.mohmedi.reza.shazify',
+            'CFBundleIconFile': 'app',
             'CFBundleVersion': '2.9.0',
             'CFBundleShortVersionString': '2.9.0',
             'NSHumanReadableCopyright': '© 2026 Sunny Jayendra Patel',

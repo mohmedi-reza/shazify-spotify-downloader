@@ -2,17 +2,21 @@
 
 <img src="./readmeAssets/social-preview.png" alt="Shazify Spotify Playlist Downloader: download Spotify playlists, albums, and tracks to local MP3s with artwork and tags" width="860" />
 
+<p>
+  <img src="./readmeAssets/shazify-mark-readme.png" alt="Shazify mark" width="56" height="56" />
+</p>
+
 <h1>Shazify &middot; Spotify Playlist Downloader</h1>
 
 <p><strong>Download Spotify playlists, albums, and tracks to local MP3s with embedded artwork and tags.</strong><br/>
 Free, open source, cross-platform. Point-and-click desktop app with a built-in headless CLI. No account, no subscription.</p>
 
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=download&color=8B2BE6&labelColor=0d1117"></a>
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/mohmedi-reza/shazify-spotify-downloader/total?style=flat-square&label=downloads&color=1ED760&labelColor=0d1117"></a>
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=stars&color=eac54f&labelColor=0d1117"></a>
-<img alt="Runs on macOS, Windows, and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-555?style=flat-square&labelColor=0d1117">
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/actions/workflows/tests.yml"><img alt="Tests status" src="https://img.shields.io/github/actions/workflow/status/mohmedi-reza/shazify-spotify-downloader/tests.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=tests&labelColor=0d1117"></a>
-<a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Custom-8B2BE6?style=flat-square&labelColor=0d1117"></a>
+<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=download&color=22C55E&labelColor=0a0a0a"></a>
+<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/mohmedi-reza/shazify-spotify-downloader/total?style=flat-square&label=downloads&color=1DB954&labelColor=0a0a0a"></a>
+<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=stars&color=E5E7EB&labelColor=0a0a0a"></a>
+<img alt="Runs on macOS, Windows, and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-111827?style=flat-square&labelColor=0a0a0a">
+<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/actions/workflows/tests.yml"><img alt="Tests status" src="https://img.shields.io/github/actions/workflow/status/mohmedi-reza/shazify-spotify-downloader/tests.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=tests&color=22C55E&labelColor=0a0a0a"></a>
+<a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Custom-22C55E?style=flat-square&labelColor=0a0a0a"></a>
 
 <br/><br/>
 
@@ -32,7 +36,7 @@ Free, open source, cross-platform. Point-and-click desktop app with a built-in h
 It is a desktop GUI built with Python and PyQt6, and every binary doubles as a headless [CLI](docs/CLI.md) for scripts, servers, and AI agents. Metadata is read from Spotify's public pages and audio is sourced and transcoded locally, so everything runs on your own machine. The one optional exception is lyrics (off by default), which are looked up on [LRCLIB](https://lrclib.net).
 
 <div align="center">
-<img src="./readmeAssets/app-window.webp" alt="Shazify downloading an album: the main window with its counter and progress line, and the preview panel showing the track's cover art, title, artist and year" width="760" />
+<img src="./readmeAssets/app-window.png" alt="Shazify desktop UI: dark glass main window with queue, Download button, and the preview panel showing the track title and artist" width="760" />
 </div>
 
 ---
@@ -121,7 +125,7 @@ Or use Gatekeeper's flow: double-click once, then **System Settings → Privacy 
 - **Sized for your screen and your eyes.** A Window size setting from 75% to 200% scales the whole window, text and buttons included, on top of your system's display scaling. Sizes that would not fit the screen are greyed out.
 
 <div align="center">
-<img src="./readmeAssets/app-settings.png" alt="Shazify settings: download folder, window size, audio format and quality, filename style, sample rate, matching and lyrics" width="440" />
+<img src="./readmeAssets/app-settings.png" alt="Shazify settings: preview and auto-download, download folder, audio format and quality, filename style, sample rate and matching" width="440" />
 </div>
 
 ---
@@ -273,6 +277,6 @@ Contributions, ideas, and bug reports are welcome.
 
 ## Author
 
-Created and maintained by **Sunny Jayendra Patel**. Questions or feedback: `sunnypatel124555@gmail.com`.
+Created and maintained by **Reza Mohmedi**. Questions or feedback: open an [issue](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues) on GitHub.
 
 Licensed under a custom educational-use license. See [LICENSE](LICENSE).
