@@ -96,3 +96,5 @@ dist-electron/
 # ---------- Project Specific ----------
 web-app/node_modules/
 localprod/
+ffmpeg/
+ffmpeg-cache/
