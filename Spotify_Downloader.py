@@ -212,6 +212,96 @@ class _YtdlpLog:
         log.debug("yt-dlp error: %s", msg)
 
 
+def _bundle_root() -> str:
+    """Repo root in source runs; PyInstaller extract dir when frozen."""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _nowplaying_helper_path() -> str | None:
+    """Path to write-now-playing.sh (Application Support preferred, then bundle)."""
+    support = os.path.join(
+        os.path.expanduser("~"), "Library", "Application Support", "Shazify", "write-now-playing.sh"
+    )
+    candidates = [
+        support,
+        os.path.join(_bundle_root(), "scripts", "write-now-playing.sh"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "write-now-playing.sh"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _ensure_macos_spotify_bridge() -> None:
+    """Copy the Spotify bridge into Application Support and load its LaunchAgent.
+
+    Automation TCC attaches to osascript/bash, not the frozen binary, so the
+    helper must exist on disk even when Shazify.app is opened from anywhere.
+    """
+    if sys.platform != "darwin":
+        return
+    import shutil
+    import subprocess
+
+    support = _config_dir()
+    dest = os.path.join(support, "write-now-playing.sh")
+    bundled = os.path.join(_bundle_root(), "scripts", "write-now-playing.sh")
+    source = bundled if os.path.isfile(bundled) else _nowplaying_helper_path()
+    if source and os.path.isfile(source):
+        try:
+            if os.path.abspath(source) != os.path.abspath(dest):
+                shutil.copy2(source, dest)
+            os.chmod(dest, 0o755)
+        except OSError as exc:
+            log.warning("could not install now-playing helper: %s", exc)
+            return
+    else:
+        log.warning("write-now-playing.sh missing from bundle; Spotify now-playing will not work")
+        return
+
+    agent_dir = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents")
+    agent_plist = os.path.join(agent_dir, "local.shazify.nowplaying.plist")
+    try:
+        os.makedirs(agent_dir, exist_ok=True)
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.shazify.nowplaying</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>{dest}</string>
+  </array>
+  <key>StartInterval</key><integer>2</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>{support}/nowplaying-agent.log</string>
+  <key>StandardErrorPath</key><string>{support}/nowplaying-agent.log</string>
+</dict>
+</plist>
+"""
+        with open(agent_plist, "w", encoding="utf-8") as f:
+            f.write(plist)
+        uid = os.getuid()
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/local.shazify.nowplaying"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", agent_plist],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        log.warning("could not load now-playing LaunchAgent: %s", exc)
+
+
 def get_ffmpeg_path():
     """Get path to FFmpeg - checks bundled first, then system paths."""
     # Check bundled FFmpeg first (for PyInstaller builds)
@@ -3659,15 +3749,14 @@ class PermissionsSetupDialog(QDialog):
     def _request_spotify(self) -> None:
         """Trigger the TCC Automation prompt via the bash bridge (not Python.app)."""
         self._spotify_status.setText("Spotify Automation — requesting…")
-        script = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "scripts", "write-now-playing.sh"
-        )
         try:
             import subprocess
 
-            if os.path.isfile(script):
+            _ensure_macos_spotify_bridge()
+            script = _nowplaying_helper_path()
+            if script:
                 subprocess.run(["/bin/bash", script], check=False, timeout=12)
-            # Also open the Automation pane so the user can flip Shazify/Terminal → Spotify.
+            # Also open the Automation pane so the user can flip Shazify/osascript → Spotify.
             subprocess.Popen(
                 [
                     "open",
@@ -3675,7 +3764,7 @@ class PermissionsSetupDialog(QDialog):
                 ]
             )
             self._spotify_status.setText(
-                "Spotify Automation — turn on Terminal/osascript → Spotify, then OK"
+                "Spotify Automation — turn on Shazify/osascript → Spotify, then OK"
             )
         except Exception as exc:
             self._spotify_status.setText(f"Spotify Automation — could not request ({exc})")
@@ -3691,7 +3780,7 @@ class PermissionsSetupDialog(QDialog):
                 ]
             )
             self._access_status.setText(
-                "Accessibility — enable Python/Shazify, then return here"
+                "Accessibility — enable Shazify, then return here"
             )
         except Exception as exc:
             self._access_status.setText(f"Accessibility — could not open Settings ({exc})")
@@ -3788,6 +3877,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._setup_tray()
         self._setup_now_playing_hotkey()
         self._setup_now_playing_watch()
+        if sys.platform == "darwin":
+            QTimer.singleShot(0, _ensure_macos_spotify_bridge)
 
         # First launch: walk Automation / Accessibility / FFmpeg so later runs don't fail silently.
         if not bool(self._config.get("setup_completed")):
@@ -4712,12 +4803,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         """Kick the shell helper once; safe if Automation is already granted to osascript."""
         import subprocess
 
-        helper = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "scripts",
-            "write-now-playing.sh",
-        )
-        if not os.path.isfile(helper):
+        helper = _nowplaying_helper_path()
+        if not helper:
+            _ensure_macos_spotify_bridge()
+            helper = _nowplaying_helper_path()
+        if not helper:
             return
         with contextlib.suppress(Exception):
             subprocess.Popen(
@@ -5482,8 +5572,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _menubar_icon_candidates(self) -> list[str]:
         """Preferred icon files for the menu-bar status item."""
         base = _config_dir()
-        here = os.path.dirname(os.path.abspath(__file__))
-        # Repo assets first — never prefer stale solid-black drops in Support.
+        here = _bundle_root()
+        # Repo/bundle assets first — never prefer stale solid-black drops in Support.
         return [
             os.path.join(here, "assets", "rachel.c@example.org"),
             os.path.join(here, "assets", "shazify-menubar.png"),

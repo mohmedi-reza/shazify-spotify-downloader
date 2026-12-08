@@ -79,6 +79,12 @@ a = Analysis(
         ('lyrics.py', '.'),
         ('Template.py', '.'),
         ('shazify_ui.py', '.'),
+        ('scripts/write-now-playing.sh', 'scripts'),
+        ('scripts/download-now-playing.sh', 'scripts'),
+        ('assets/shazify-menubar.png', 'assets'),
+        ('assets/shazify-menubar@2x.png', 'assets'),
+        ('assets/shazify-logo-white.png', 'assets'),
+        ('assets/shazify-mark.png', 'assets'),
     ] + ffmpeg_datas,
     hiddenimports=[
         'shazify_cli',
@@ -91,6 +97,11 @@ a = Analysis(
         'mutagen.easyid3',
         'yt_dlp',
         'requests',
+        # macOS global hotkeys (⌘⇧D / ⌘⇧A) via NSEvent
+        'objc',
+        'AppKit',
+        'Foundation',
+        'CoreFoundation',
     ],
     hookspath=[],
     hooksconfig={},
@@ -148,6 +159,14 @@ if is_mac:
             'CFBundleShortVersionString': '2.9.0',
             'NSHumanReadableCopyright': '© 2026 Sunny Jayendra Patel',
             'NSHighResolutionCapable': True,
+            'NSAppleEventsUsageDescription': (
+                'Shazify reads the track playing in Spotify so you can queue '
+                'and download it without copying links.'
+            ),
+            'NSAppleMusicUsageDescription': (
+                'Shazify needs access to control and read Spotify playback '
+                'for now-playing capture.'
+            ),
         },
     )
 else:
