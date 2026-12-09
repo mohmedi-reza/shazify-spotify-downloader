@@ -14,6 +14,8 @@ from shazify_ui import (
     GLASS_PANEL_QSS,
     HomeView,
     INSET_CONTENT,
+    INSET_PLAYER_BOTTOM,
+    INSET_PLAYER_TOP,
     INSET_SHELL,
     LIST_GAP,
     LUCIDE_GLYPH,
@@ -129,19 +131,32 @@ class Ui_MainWindow(object):
         self.frame.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
         outer.addWidget(self.frame, 1)
 
-        # Web `.desktop` grid approximation with nested layouts
-        shell = QtWidgets.QGridLayout(self.frame)
-        # Web `--edge` / `--gap` — keep a slim gutter, not a thick black frame.
-        shell.setContentsMargins(INSET_SHELL, INSET_SHELL, INSET_SHELL, INSET_SHELL)
-        shell.setHorizontalSpacing(GAP_SHELL)
-        shell.setVerticalSpacing(INSET_SHELL)
-        shell.setColumnStretch(1, 1)
-        shell.setRowStretch(1, 1)
+        # Shell: splitter (side · mid · preview) over the floating player.
+        shell = QtWidgets.QVBoxLayout(self.frame)
+        shell.setContentsMargins(INSET_SHELL, INSET_SHELL, INSET_SHELL, 0)
+        shell.setSpacing(GAP_SHELL)
 
-        # —— Sidebar ——
+        self.shellSplit = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        self.shellSplit.setObjectName("shellSplit")
+        self.shellSplit.setChildrenCollapsible(False)
+        self.shellSplit.setHandleWidth(GAP_SHELL)
+        self.shellSplit.setStyleSheet(
+            "QSplitter::handle{background:transparent;}"
+            "QSplitter::handle:hover{background:rgba(255,255,255,0.06);}"
+        )
+
+        # —— Sidebar (only pane that can go mini) ——
         self.sideNav = SideNav()
         self.sideNav.setObjectName("sideNav")
-        shell.addWidget(self.sideNav, 0, 0, 2, 1)
+        self.shellSplit.addWidget(self.sideNav)
+
+        # —— Mid column: search + content ——
+        self.midColumn = QtWidgets.QWidget()
+        self.midColumn.setObjectName("midColumn")
+        self.midColumn.setMinimumWidth(360)
+        mid = QtWidgets.QVBoxLayout(self.midColumn)
+        mid.setContentsMargins(0, 0, 0, 0)
+        mid.setSpacing(GAP_SHELL)
 
         # —— Top search ——
         self.searchBar = QtWidgets.QFrame()
@@ -195,7 +210,7 @@ class Ui_MainWindow(object):
         self.DownloadBtn = self.AddBtn
         self.composer = self.searchBar
         self.linkRow = self.searchBar
-        shell.addWidget(self.searchBar, 0, 1)
+        mid.addWidget(self.searchBar)
 
         # Header action icons removed — Downloads / Library / Settings live in the side nav;
         # window close uses native chrome / tray. Keep hidden stubs for wiring + tests.
@@ -254,11 +269,16 @@ class Ui_MainWindow(object):
         sec_head.setSpacing(SPACE_MD)
         sec_left = QtWidgets.QVBoxLayout()
         sec_left.setSpacing(SPACE_SM)
-        self.sectionTitle = QtWidgets.QLabel("Library")
+        self.sectionTitle = QtWidgets.QLabel("Your library")
         self.sectionTitle.setObjectName("sectionTitle")
-        self.sectionTitle.setFont(ui_font(28, bold=True))
+        self.sectionTitle.setFont(ui_font(34, bold=True))
+        self.sectionTitle.setStyleSheet(
+            f"QLabel#sectionTitle{{color:{TEXT_PRIMARY};letter-spacing:-0.6px;}}"
+        )
         sec_left.addWidget(self.sectionTitle)
-        self.sectionSub = QtWidgets.QLabel("Queue, local files, and playlists.")
+        self.sectionSub = QtWidgets.QLabel(
+            "Downloads, folders, and playlists in one place."
+        )
         self.sectionSub.setObjectName("sectionSub")
         self.sectionSub.setFont(ui_font(13))
         sec_left.addWidget(self.sectionSub)
@@ -283,10 +303,16 @@ class Ui_MainWindow(object):
         tab_head = QtWidgets.QHBoxLayout()
         tab_head.setSpacing(SPACE_MD)
         tab_head.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter)
-        self.listSeg = SegmentedTabs(["Queue", "History", "Playlists"])
+        self.listSeg = SegmentedTabs(
+            ["Queue", "Downloads", "Folders", "Playlists"]
+        )
         self.listSeg.setObjectName("listSeg")
         tab_head.addWidget(self.listSeg, 0)
         tab_head.addStretch(1)
+        self.folderSortSeg = SegmentedTabs(["Name", "Artist", "Newest"])
+        self.folderSortSeg.setObjectName("folderSortSeg")
+        self.folderSortSeg.hide()
+        tab_head.addWidget(self.folderSortSeg, 0)
         self.ClearQueueBtn = PaintedPillButton("Clear", height=36)
         self.ClearQueueBtn.setObjectName("ClearQueueBtn")
         self.ClearQueueBtn.setFont(ui_font(12, bold=True))
@@ -300,8 +326,9 @@ class Ui_MainWindow(object):
         lib.addSpacing(SPACE_LG)
 
         self.queueTab = self.listSeg._buttons[0]
-        self.historyTab = self.listSeg._buttons[1]
-        self.playlistsTab = self.listSeg._buttons[2]
+        self.historyTab = self.listSeg._buttons[1]  # Downloads
+        self.foldersTab = self.listSeg._buttons[2]
+        self.playlistsTab = self.listSeg._buttons[3]
         self.queueLabel = self.queueTab
         self.historyLabel = self.historyTab
         self.queueCount = QtWidgets.QLabel("0")
@@ -330,12 +357,14 @@ class Ui_MainWindow(object):
         empty_layout.addStretch(1)
         self.emptyGlyph = QtWidgets.QLabel("")
         self.emptyGlyph.hide()
-        self.emptyTitle = QtWidgets.QLabel("No tracks yet")
+        self.emptyTitle = QtWidgets.QLabel("Queue is empty")
         self.emptyTitle.setObjectName("emptyTitle")
         self.emptyTitle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.emptyTitle.setFont(ui_font(18, bold=True))
         empty_layout.addWidget(self.emptyTitle)
-        self.emptyHint = QtWidgets.QLabel("Paste a Spotify link above to start a queue")
+        self.emptyHint = QtWidgets.QLabel(
+            "Paste a Spotify track, album, or playlist link to get started."
+        )
         self.emptyHint.setObjectName("emptyHint")
         self.emptyHint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.emptyHint.setFont(ui_font(13))
@@ -360,6 +389,14 @@ class Ui_MainWindow(object):
             QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
         self.listTabs.addWidget(self.HistoryList)
+
+        self.FoldersList = FadeScrollList()
+        self.FoldersList.setObjectName("FoldersList")
+        self.FoldersList.setSpacing(LIST_GAP)
+        self.FoldersList.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.listTabs.addWidget(self.FoldersList)
 
         self.playlistStack = QtWidgets.QStackedWidget()
         self.playlistStack.setObjectName("playlistStack")
@@ -434,26 +471,52 @@ class Ui_MainWindow(object):
         lib.addWidget(self.listShell, 1)
         self.viewStack.addWidget(self.libraryHost)
 
-        content_lay.addWidget(self.viewStack, 1)
-        shell.addWidget(self.contentPane, 1, 1)
+        # View 2: Settings (Spotify-like page inside the app frame)
+        self.settingsHost = QtWidgets.QWidget()
+        self.settingsHost.setObjectName("settingsHost")
+        self.settingsHost.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        self.settingsHost.setStyleSheet(
+            "QWidget#settingsHost{background:transparent;border:none;}"
+        )
+        settings_lay = QtWidgets.QVBoxLayout(self.settingsHost)
+        settings_lay.setContentsMargins(0, 0, 0, 0)
+        settings_lay.setSpacing(0)
+        self.viewStack.addWidget(self.settingsHost)
 
-        # —— Preview (right) ——
+        content_lay.addWidget(self.viewStack, 1)
+        mid.addWidget(self.contentPane, 1)
+        self.shellSplit.addWidget(self.midColumn)
+
+        # —— Preview (right) — cannot go mini; hard min/max ——
         self.previewHost = QtWidgets.QFrame()
         self.previewHost.setObjectName("previewHost")
         self.previewHost.setMinimumWidth(265)
         self.previewHost.setMaximumWidth(325)
         self.previewHost.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
-        shell.addWidget(self.previewHost, 0, 2, 2, 1)
+        self.shellSplit.addWidget(self.previewHost)
+
+        self.shellSplit.setStretchFactor(0, 0)
+        self.shellSplit.setStretchFactor(1, 1)
+        self.shellSplit.setStretchFactor(2, 0)
+        self.shellSplit.setSizes(
+            [SideNav.RAIL_W, 720, 290]
+        )
+        shell.addWidget(self.shellSplit, 1)
 
         self.previewDivider = QtWidgets.QFrame(self.centralwidget)
         self.previewDivider.setObjectName("previewDivider")
         self.previewDivider.hide()
 
-        # —— Player (full width) ——
+        # —— Floating player — full width under the splitter ——
         self.stickyFooter = QtWidgets.QWidget()
         self.stickyFooter.setObjectName("stickyFooter")
+        self.stickyFooter.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True
+        )
         foot = QtWidgets.QVBoxLayout(self.stickyFooter)
-        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setContentsMargins(0, INSET_PLAYER_TOP, 0, INSET_PLAYER_BOTTOM)
         foot.setSpacing(0)
         self.actionStack = QtWidgets.QStackedWidget()
         self.actionStack.setObjectName("actionStack")
@@ -463,7 +526,7 @@ class Ui_MainWindow(object):
         self.actionStack.addWidget(self.PlayerBar)
         self.actionStack.setCurrentIndex(1)
         foot.addWidget(self.actionStack)
-        shell.addWidget(self.stickyFooter, 2, 0, 1, 3)
+        shell.addWidget(self.stickyFooter, 0)
 
         # Hidden settings checkboxes (parented — unparented QWidget == blank OS window)
         self.showPreviewCheck = CheckBox(self.centralwidget)
@@ -474,7 +537,7 @@ class Ui_MainWindow(object):
         self.AddMetaDataCheck.setObjectName("AddMetaDataCheck")
         self.AddMetaDataCheck.setText("Tags")
         self.AddMetaDataCheck.hide()
-        self.version = QtWidgets.QLabel("2.10.0", self.centralwidget)
+        self.version = QtWidgets.QLabel("2.11.0", self.centralwidget)
         self.version.setObjectName("version")
         self.version.hide()
 

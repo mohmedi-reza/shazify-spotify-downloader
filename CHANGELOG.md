@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-09
+
+### Added
+- **Last-playback resume.** the track (and playlist context) you were playing is restored on launch, paused at the last position.
+- **Custom library folders, Downloads vs Folders tabs, Liked Songs, and a Spotify-style settings page** inside the glass frame.
+- **Donate / About sheets** with a single-layer rounded card; release builds open donatr.ee in the system browser (source installs can still use WebEngine).
+
+### Changed
+- **Windows ↔ macOS parity for listen + hotkeys.** Windows uses SMTC + `RegisterHotKey` on a message-only HWND (works from the tray); macOS keeps Automation/Accessibility. Preview copy no longer mentions Accessibility on Windows.
+- **Cover pipeline hardened** across player, rows, hero, and preview — cache → embedded tags → Spotify oEmbed, with the player bar kept in sync when art lands late.
+- **Preview equalizer** is a softer Apple Music–style luminous halo; Spotify status lives only on the right preview rail.
+- **Release binaries are leaner.** PyInstaller excludes Qt WebEngine / QML / unused Qt modules, ships platform-specific helpers only, and strips on macOS/Linux.
+
+### Fixed
+- **Settings** form is rounded, uses painted toggle switches, working filter search, quieter category labels, and clearer dropdowns.
+- **Donate WebView** (source) scrolls again and rounds via a graphics clip; frozen builds skip Chromium on purpose.
+
 ## [2.10.0] - 2026-12-09
 
 ### Added
@@ -546,7 +563,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...HEAD
+[2.11.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.7.0...v2.8.0

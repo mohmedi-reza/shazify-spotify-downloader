@@ -4320,9 +4320,8 @@ class TestSettingsDialog:
         qapp.processEvents()
         assert dlg._scroll.verticalScrollBar().maximum() > 0
 
-    def test_dialog_is_as_tall_as_its_settings_when_the_screen_has_room(self, qapp, monkeypatch):
-        """Its height was measured with the hints wrapped at a narrower width than they
-        get, which left a blank band above the buttons on any screen that fits it."""
+    def test_dialog_scrolls_when_settings_exceed_the_frame(self, qapp, monkeypatch):
+        """Spotify-style settings use a fixed glass frame + scroll, not grow-to-fit."""
         from PyQt6.QtCore import QRect
 
         from Spotify_Downloader import SettingsDialog
@@ -4332,19 +4331,16 @@ class TestSettingsDialog:
             def availableGeometry():
                 return QRect(0, 0, 4000, 4000)
 
-        with monkeypatch.context() as patched:  # qt needs the real screen back to show it
+        with monkeypatch.context() as patched:
             patched.setattr(SettingsDialog, "screen", lambda _self: RoomyScreen)
             dlg = SettingsDialog(None, {})
         dlg.show()
         qapp.processEvents()
         rows = dlg._scroll.widget()
-        needed = rows.layout().totalHeightForWidth(rows.width())
-        blank = dlg._scroll.viewport().height() - needed
-        scroll_range = dlg._scroll.verticalScrollBar().maximum()
-        dlg.close()  # before asserting: a dialog left open by a failure trips later tests
-        # at most the lines the hints would gain at the width a scrollbar leaves them
-        assert 0 <= blank <= 24
-        assert scroll_range == 0
+        content_h = rows.layout().totalHeightForWidth(max(rows.width(), 1))
+        dlg.close()
+        assert content_h > dlg._scroll.viewport().height()
+        assert dlg.height() <= 720 + 1
 
     def test_non_transcode_formats_disable_sample_rate_selector(self, qapp):
         """opus and m4a can't honor a pinned rate (48 kHz-only codec /
@@ -5299,7 +5295,7 @@ class TestUiScale:
         import Spotify_Downloader as sd
 
         class FakeDialog:
-            def __init__(self, _parent, cfg):
+            def __init__(self, _parent, cfg, *, as_page: bool = False):
                 self.cfg = dict(cfg)
 
             def exec(self):
@@ -5318,6 +5314,8 @@ class TestUiScale:
             sd.QApplication, "quit", lambda *_: calls.__setitem__("quit", calls["quit"] + 1)
         )
         win = sd.MainWindow()
+        # Exercise the modal fallback path (FakeDialog has no page signals).
+        win.settingsHost = None
         win._config["ui_scale"] = "100"
         win._is_downloading = downloading
         monkeypatch.setattr(

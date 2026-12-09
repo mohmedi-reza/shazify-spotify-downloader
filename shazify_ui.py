@@ -8,8 +8,10 @@ how one fixed-size window ends up with different text sizes per platform.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import math
+import os
 import sys
 
 from PyQt6.QtCore import (
@@ -23,12 +25,14 @@ from PyQt6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QUrl,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QIcon,
@@ -38,19 +42,25 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QRegion,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
+    QGraphicsEffect,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -67,32 +77,34 @@ GREEN = QColor(245, 245, 245)  # progress fill (monochrome)
 VIOLET = QColor(18, 18, 18)
 DEEP_VIOLET = QColor(0, 0, 0)
 
-# —— Design system (glass shell) ——
-# Radius nest: glass panels → controls/nav → rows → chips/covers.
-BG_PAGE = "#070707"
-BG_CONTENT = "qlineargradient(x1:0,y1:0,x2:0.35,y2:1, stop:0 #060606, stop:1 #101010)"
-BG_GLASS = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #171717, stop:0.63 #0d0d0d, stop:1 #171717)"
-BG_SIDEBAR = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #121212, stop:0.57 #090909, stop:1 #171717)"
-BG_PLAYER = "qlineargradient(x1:0,y1:0,x2:1,y2:0.4, stop:0 #212121, stop:0.29 #101010, stop:1 #151515)"
-BG_SEARCH = "qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #111111, stop:0.77 #121212, stop:1 #1a1a1a)"
+# —— Design system (glass shell · Music liquid-glass logic) ——
+# Sidebar quieter than content; player is a floating pill, not a dock slab.
+# Radius nest: glass panels → pill player → controls/nav → rows → chips/covers.
+BG_PAGE = "#050505"
+BG_CONTENT = "qlineargradient(x1:0,y1:0,x2:0.2,y2:1, stop:0 #0c0c0c, stop:1 #141414)"
+BG_GLASS = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #161616, stop:0.63 #0e0e0e, stop:1 #161616)"
+BG_SIDEBAR = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #0a0a0a, stop:0.55 #070707, stop:1 #0c0c0c)"
+BG_PLAYER = "qlineargradient(x1:0,y1:0,x2:1,y2:0.55, stop:0 #1c1c1c, stop:0.4 #121212, stop:1 #181818)"
+BG_SEARCH = "qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #101010, stop:0.77 #121212, stop:1 #181818)"
 BG_MENU = "#1A1A1A"
 # Qt QSS is #AARRGGBB — never CSS #RRGGBBAA (that made #ffffff29 paint yellow).
 # Borders kept nearly invisible — separation comes from fill, not outlines.
 BORDER_GLASS = "rgba(255,255,255,0.00)"
 BORDER_SOFT = "rgba(255,255,255,0.00)"
 BORDER_HAIR = "rgba(255,255,255,0.00)"
-TEXT_PRIMARY = "#f7f7f7"
-TEXT_SECONDARY = "#bcbcbc"
-TEXT_MUTED = "#a7a7a7"
+TEXT_PRIMARY = "#f5f5f7"
+TEXT_SECONDARY = "#9a9a9e"
+TEXT_MUTED = "#7c7c80"
 TEXT_INVERSE = "#0a0a0a"
 SILVER_CTA = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #f7f7f7, stop:1 #aaaaaa)"
-RADIUS_GLASS = 28
-RADIUS_CONTROL = 18
-RADIUS_NAV = 18
-RADIUS_ROW = 16
-RADIUS_CHIP = 12
-RADIUS_COVER = 12
-RADIUS_COVER_LG = 16
+RADIUS_GLASS = 26
+RADIUS_PLAYER = 26  # same outer radius as sidebar / preview panels
+RADIUS_CONTROL = 16
+RADIUS_NAV = 12
+RADIUS_ROW = 14
+RADIUS_CHIP = 11
+RADIUS_COVER = 11
+RADIUS_COVER_LG = 14
 RADIUS_MENU = 12
 # Layout rhythm — 4pt base; everything snaps to this scale.
 SPACE_XS = 4
@@ -102,12 +114,24 @@ SPACE_LG = 16
 SPACE_XL = 20
 SPACE_2XL = 24
 SPACE_3XL = 32
-INSET_CONTENT = 20
-INSET_SHELL = 8
+INSET_CONTENT = 24
+# Single outer gutter — sidebar, preview, and player share this edge.
+INSET_SHELL = 12
 GAP_SHELL = 12
+# Vertical gap above the floating player (same as GAP_SHELL).
+INSET_PLAYER_TOP = GAP_SHELL
+INSET_PLAYER_BOTTOM = INSET_SHELL
+# Inner padding inside glass panels (preview / nav / player chrome).
+INSET_PANEL = 16  # == SPACE_LG
 LIST_GAP = 8
 ROW_PAD_X = 12
 ROW_PAD_Y = 8
+# Type scale (Music: one loud page title, quiet chrome).
+TYPE_PAGE = 34
+TYPE_HERO = 40
+TYPE_SECTION = 22
+TYPE_NAV = 13
+TYPE_BRAND = 17
 
 # Shared status color map (banner + preview).
 STATUS_COLORS = {
@@ -232,6 +256,8 @@ def popup_menu(
 
 
 AUTHOR_URL = "https://github.com/mohmedi-reza"
+DONATE_URL = "https://donatr.ee/mohmedi/"
+REPO_URL = "https://github.com/mohmedi-reza/shazify-spotify-downloader"
 
 # Official Shazam mark (viewBox 0 0 24 24). Circle with S cutouts via evenodd.
 _SHAZAM_PATH = (
@@ -843,6 +869,11 @@ class ToggleSwitch(QCheckBox):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(self.W, self.H)
         self.setText("")
+        # Own paint — kill inherited QCheckBox::indicator QSS from parents.
+        self.setStyleSheet(
+            "QCheckBox{background:transparent;border:none;spacing:0;padding:0;}"
+            "QCheckBox::indicator{width:0;height:0;border:none;background:transparent;}"
+        )
 
     def sizeHint(self) -> QSize:
         return QSize(self.W, self.H)
@@ -854,26 +885,37 @@ class ToggleSwitch(QCheckBox):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         on = self.isChecked()
+        enabled = self.isEnabled()
         track = QRectF(0.5, 0.5, self.W - 1.0, self.H - 1.0)
         if on:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 220))
+            painter.setBrush(QColor(255, 255, 255, 220 if enabled else 110))
         else:
-            painter.setPen(QPen(QColor(255, 255, 255, 40), 1))
-            painter.setBrush(QColor(255, 255, 255, 18 if self.underMouse() else 10))
+            painter.setPen(QPen(QColor(255, 255, 255, 40 if enabled else 22), 1))
+            painter.setBrush(
+                QColor(
+                    255,
+                    255,
+                    255,
+                    (18 if self.underMouse() else 10) if enabled else 6,
+                )
+            )
         painter.drawRoundedRect(track, self.H / 2, self.H / 2)
         knob_d = self.H - 8
         x = self.W - knob_d - 4 if on else 4
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(18, 18, 18) if on else QColor(255, 255, 255, 200))
+        if on:
+            painter.setBrush(QColor(18, 18, 18, 255 if enabled else 160))
+        else:
+            painter.setBrush(QColor(255, 255, 255, 200 if enabled else 110))
         painter.drawEllipse(QRectF(x, 4, knob_d, knob_d))
 
 
 class CoverStage(QWidget):
-    """Cover art with a soft glass equalizer halo — bars live outside the image, never warp it."""
+    """Cover with an Apple Music–style luminous equalizer halo (never warps the art)."""
 
-    HALO = 20
-    BARS = 40
+    HALO = 28
+    BARS = 56
 
     def __init__(self, cover_size: int = 160, parent: QWidget | None = None):
         super().__init__(parent)
@@ -886,7 +928,7 @@ class CoverStage(QWidget):
         self._playing = False
         self._phase = 0.0
         self._timer = QTimer(self)
-        self._timer.setInterval(33)
+        self._timer.setInterval(28)
         self._timer.timeout.connect(self._tick)
 
     @property
@@ -894,7 +936,7 @@ class CoverStage(QWidget):
         return self._cover
 
     def set_playing(self, playing: bool) -> None:
-        """Halo follows Spotify; bars only paint once cover art is actually here."""
+        """Halo follows playback; radiant bars only once cover art is here."""
         self._want_playing = bool(playing)
         active = self._want_playing and self._cover.has_image()
         if active == self._playing:
@@ -917,7 +959,7 @@ class CoverStage(QWidget):
             self._timer.stop()
             self.update()
             return
-        self._phase += 0.11
+        self._phase += 0.085
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -930,39 +972,59 @@ class CoverStage(QWidget):
         cx = self.width() / 2.0
         cy = self.height() / 2.0
         cover_r = self._cover.width() / 2.0
+        breath = 0.5 + 0.5 * math.sin(self._phase * 0.9)
 
-        # Soft frosted ring behind the bars (glass plate, not a drop-shadow).
-        painter.setBrush(QColor(255, 255, 255, 14))
-        painter.drawEllipse(
-            QPointF(cx, cy),
-            cover_r + self.HALO * 0.92,
-            cover_r + self.HALO * 0.92,
-        )
-        painter.setBrush(QColor(255, 255, 255, 8))
-        painter.drawEllipse(QPointF(cx, cy), cover_r + 5.0, cover_r + 5.0)
+        # Soft ambient bloom — MagSafe / Music glow, not a drop-shadow.
+        for radius, alpha in (
+            (cover_r + self.HALO * 1.05, int(10 + 8 * breath)),
+            (cover_r + self.HALO * 0.72, int(16 + 10 * breath)),
+            (cover_r + 8.0, int(12 + 6 * breath)),
+        ):
+            painter.setBrush(QColor(255, 255, 255, alpha))
+            painter.drawEllipse(QPointF(cx, cy), radius, radius)
 
-        bar_w = 2.4
+        # Concentric glass rings that pulse gently outward.
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for i, share in enumerate((0.42, 0.68, 0.94)):
+            pulse = 0.55 + 0.45 * math.sin(self._phase * 1.15 - i * 0.85)
+            painter.setPen(
+                QPen(QColor(255, 255, 255, int(10 + 22 * pulse)), 1.15)
+            )
+            rad = cover_r + 4.0 + (self.HALO - 4.0) * share * (0.92 + 0.08 * pulse)
+            painter.drawEllipse(QPointF(cx, cy), rad, rad)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        bar_w = 2.15
         for i in range(self.BARS):
             wave = (
-                0.55 * math.sin(self._phase * 1.65 + i * 0.52)
-                + 0.28 * math.sin(self._phase * 2.85 + i * 1.05)
-                + 0.17 * math.sin(self._phase * 0.75 + i * 0.21)
+                0.48 * math.sin(self._phase * 1.55 + i * 0.48)
+                + 0.30 * math.sin(self._phase * 2.65 + i * 0.97)
+                + 0.22 * math.sin(self._phase * 0.72 + i * 0.19)
             )
-            amp = 0.32 + 0.68 * (0.5 + 0.5 * wave)
-            length = 4.5 + (self.HALO - 7.5) * amp
+            amp = 0.28 + 0.72 * (0.5 + 0.5 * wave)
+            length = 5.0 + (self.HALO - 9.0) * amp
             angle = (i / self.BARS) * 2.0 * math.pi - math.pi / 2.0
 
             painter.save()
             painter.translate(cx, cy)
             painter.rotate(math.degrees(angle) + 90.0)
-            # Capsule sits just outside the cover edge, growing outward.
-            rect = QRectF(-bar_w / 2.0, -(cover_r + 3.0 + length), bar_w, length)
-            painter.setBrush(QColor(255, 255, 255, int(22 + 48 * amp)))
+            # Soft outer glow capsule
+            glow = QRectF(
+                -bar_w * 0.95,
+                -(cover_r + 2.4 + length + 1.2),
+                bar_w * 1.9,
+                length + 2.4,
+            )
+            painter.setBrush(QColor(255, 255, 255, int(6 + 14 * amp)))
+            painter.drawRoundedRect(glow, bar_w, bar_w)
+            # Primary glass bar
+            rect = QRectF(-bar_w / 2.0, -(cover_r + 2.8 + length), bar_w, length)
+            painter.setBrush(QColor(255, 255, 255, int(28 + 56 * amp)))
             painter.drawRoundedRect(rect, bar_w / 2.0, bar_w / 2.0)
-            # Inner glass highlight — keeps the bar soft, not chalky.
-            painter.setBrush(QColor(255, 255, 255, int(10 + 22 * amp)))
+            # Specular highlight
+            painter.setBrush(QColor(255, 255, 255, int(14 + 28 * amp)))
             painter.drawRoundedRect(
-                rect.adjusted(0.35, 0.6, -0.35, -0.6),
+                rect.adjusted(0.4, 0.7, -0.4, -0.7),
                 bar_w / 2.0,
                 bar_w / 2.0,
             )
@@ -970,7 +1032,7 @@ class CoverStage(QWidget):
 
 
 class CoverArt(QWidget):
-    """Square album art with rounded corners; an empty record sleeve until the art arrives."""
+    """Square album art with nested rounded corners; luminous sleeve while art loads."""
 
     RADIUS = 14
 
@@ -1034,25 +1096,42 @@ class CoverArt(QWidget):
             painter.drawPixmap(0, 0, self._fit())
         else:
             self._paint_sleeve(painter, frame)
-        # a hairline, so art the colour of the panel still has an edge
-        painter.setPen(QPen(QColor(255, 255, 255, 46), 1))
+        # Hairline inside the rounded mask — avoids a white fringe outside the corner.
+        painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        edge = frame.adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.drawRoundedRect(edge, self.RADIUS - 0.5, self.RADIUS - 0.5)
+        edge = frame.adjusted(1.0, 1.0, -1.0, -1.0)
+        painter.drawRoundedRect(edge, max(0.0, self.RADIUS - 1.0), max(0.0, self.RADIUS - 1.0))
 
     def _paint_sleeve(self, painter: QPainter, frame: QRectF) -> None:
+        """Quiet glass vinyl — soft radial plate + sonar rings (Apple idle chrome)."""
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 34))
+        # Soft gradient plate (drawn as layered fills — Qt radial is heavy here).
+        painter.setBrush(QColor(255, 255, 255, 18))
         painter.drawRoundedRect(frame, self.RADIUS, self.RADIUS)
+        painter.setBrush(QColor(255, 255, 255, 10))
+        inset = frame.adjusted(10, 10, -10, -10)
+        painter.drawRoundedRect(inset, max(6.0, self.RADIUS - 6.0), max(6.0, self.RADIUS - 6.0))
+
         centre = frame.center()
         side = min(frame.width(), frame.height())
-        for share, alpha in ((0.29, 30), (0.105, 56), (0.02, 150)):  # disc, label, spindle
+        # Soft concentric sonar
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for share, alpha in ((0.38, 18), (0.28, 28), (0.18, 40)):
+            painter.setPen(QPen(QColor(255, 255, 255, alpha), 1.1))
+            painter.drawEllipse(centre, side * share, side * share)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for share, alpha in ((0.11, 70), (0.035, 160)):
             painter.setBrush(QColor(255, 255, 255, alpha))
             painter.drawEllipse(centre, side * share, side * share)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        for share in (0.17, 0.23):  # grooves
-            painter.drawEllipse(centre, side * share, side * share)
+        # Quiet waveform ticks under the disc
+        painter.setPen(QPen(QColor(255, 255, 255, 55), 1.6))
+        base_y = centre.y() + side * 0.22
+        for i, ht in enumerate((5, 10, 7, 14, 9, 12, 6)):
+            x = centre.x() - 21 + i * 7
+            painter.drawLine(
+                QPointF(x, base_y - ht * 0.5),
+                QPointF(x, base_y + ht * 0.5),
+            )
 
 
 class Tag(QLabel):
@@ -1252,11 +1331,13 @@ class LucideIconButton(QPushButton):
         "info": "About",
         "shuffle": "Shuffle",
         "volume": "Volume",
-        "clock": "History",
+        "clock": "Downloads",
         "grid": "Grid",
         "user": "Profile",
         "live": "Spotify Live",
-        "heart": "Add to queue",
+        "heart": "Like",
+        "donate": "Donate",
+        "chevron-left": "Collapse",
     }
 
     def __init__(
@@ -1367,6 +1448,9 @@ class LucideIconButton(QPushButton):
             # lucide:x
             painter.drawLine(P(18, 6), P(6, 18))
             painter.drawLine(P(6, 6), P(18, 18))
+        elif k == "chevron-left":
+            painter.drawLine(P(15, 6), P(9, 12))
+            painter.drawLine(P(9, 12), P(15, 18))
         elif k == "link":
             # lucide:link — two overlapping chain loops
             painter.drawRoundedRect(
@@ -1580,6 +1664,30 @@ class LucideIconButton(QPushButton):
             heart.cubicTo(P(13.5, 5.5), P(16.5, 5), P(18.5, 7.5))
             heart.cubicTo(P(21, 11), P(19, 15), P(12, 20))
             painter.drawPath(heart)
+        elif k == "donate":
+            # lucide:hand-heart — palm + small heart (donate)
+            palm = QPainterPath()
+            palm.moveTo(P(4, 14))
+            palm.quadTo(P(4, 10), P(7, 10))
+            palm.lineTo(P(10, 10))
+            palm.lineTo(P(11, 7))
+            palm.quadTo(P(12, 5.5), P(13.2, 7))
+            palm.lineTo(P(14, 10))
+            palm.lineTo(P(16, 9.5))
+            palm.quadTo(P(18, 9.5), P(18, 12))
+            palm.lineTo(P(18, 16))
+            palm.quadTo(P(18, 20), P(14, 20))
+            palm.lineTo(P(7, 20))
+            palm.quadTo(P(4, 20), P(4, 16))
+            palm.closeSubpath()
+            painter.drawPath(palm)
+            heart = QPainterPath()
+            heart.moveTo(P(16.5, 7.2))
+            heart.cubicTo(P(14.2, 5.2), P(13.2, 3.6), P(14.6, 2.6))
+            heart.cubicTo(P(15.5, 2.0), P(16.3, 2.4), P(16.5, 3.2))
+            heart.cubicTo(P(16.7, 2.4), P(17.5, 2.0), P(18.4, 2.6))
+            heart.cubicTo(P(19.8, 3.6), P(18.8, 5.2), P(16.5, 7.2))
+            painter.drawPath(heart)
 
 
 class HeroPlayButton(QPushButton):
@@ -1656,12 +1764,13 @@ class PreviewPanel(QFrame):
     TUCK = 5
     INSET = 24
     COVER = 200
-    EMPTY_TITLE = "Waiting"
-    EMPTY_HINT = "Play something on Spotify"
+    EMPTY_TITLE = "Spotify isn’t running"
+    EMPTY_HINT = "Open Spotify and play anything — Shazify notices automatically."
     add_requested = pyqtSignal()
     download_requested = pyqtSignal()
     copy_requested = pyqtSignal()
     auto_toggled = pyqtSignal(bool)
+    donate_requested = pyqtSignal()
 
     def __init__(
         self,
@@ -1684,10 +1793,11 @@ class PreviewPanel(QFrame):
         self._track_url = ""
         self._animation: QPropertyAnimation | None = None
         self._has_track = False
+        self._spotify_state = "offline"
 
         if self._embedded:
             root = QVBoxLayout(self)
-            root.setContentsMargins(SPACE_LG, SPACE_XL, SPACE_LG, SPACE_MD)
+            root.setContentsMargins(INSET_PANEL, SPACE_XL, INSET_PANEL, INSET_PANEL)
             self.setStyleSheet(
                 "QFrame#previewPanel{background:transparent;border:none;}"
             )
@@ -1698,17 +1808,20 @@ class PreviewPanel(QFrame):
                 self.setGeometry(card.x() + card.width() - self.TUCK, card.y() + 10, 0, height)
                 self.stackUnder(card)
             root = QVBoxLayout(self)
-            root.setContentsMargins(self.TUCK + self.INSET, 28, self.INSET, SPACE_XL)
+            root.setContentsMargins(
+                self.TUCK + INSET_PANEL, SPACE_2XL, INSET_PANEL, SPACE_XL
+            )
         root.setSpacing(0)
         root.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
         self._stage = CoverStage(self.COVER)
         self._cover = self._stage.cover
-        self._cover.RADIUS = 20 if self._embedded else RADIUS_COVER_LG
+        # Nest cover radius inside preview glass (outer 26 − panel pad ≈ 18).
+        self._cover.RADIUS = float(max(12, RADIUS_GLASS - INSET_PANEL + 8))
         root.addWidget(self._stage, 0, Qt.AlignmentFlag.AlignHCenter)
         root.addSpacing(SPACE_MD)
 
-        self._content_w = self.COVER + 24
+        self._content_w = self.COVER
         self._title = QLabel(self.EMPTY_TITLE)
         self._title.setFont(ui_font(16, bold=True))
         self._title.setStyleSheet(f"color:{TEXT_PRIMARY};background:transparent;")
@@ -1797,7 +1910,7 @@ class PreviewPanel(QFrame):
             "}"
         )
         auto_row = QHBoxLayout(self.auto_btn)
-        auto_row.setContentsMargins(SPACE_LG, 0, SPACE_LG, 0)
+        auto_row.setContentsMargins(INSET_PANEL, 0, INSET_PANEL, 0)
         auto_row.setSpacing(SPACE_MD)
         self._auto_label = QLabel("Auto-download")
         self._auto_label.setFont(ui_font(13, bold=True))
@@ -1811,18 +1924,36 @@ class PreviewPanel(QFrame):
         root.addWidget(self.auto_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         root.addSpacing(SPACE_MD)
 
+        credit_row = QHBoxLayout()
+        credit_row.setContentsMargins(0, 0, 0, 0)
+        credit_row.setSpacing(SPACE_SM)
+        credit_row.addStretch(1)
         self._credit = QLabel(
-            f'<a href="{AUTHOR_URL}" style="color:rgba(255,255,255,0.28);'
+            f'<a href="{AUTHOR_URL}" style="color:rgba(255,255,255,0.34);'
             'text-decoration:none;">Made by Reza Mohmedi</a>'
         )
         self._credit.setObjectName("previewCredit")
         self._credit.setFont(ui_font(9))
         self._credit.setStyleSheet("background:transparent;")
-        self._credit.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._credit.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self._credit.setTextFormat(Qt.TextFormat.RichText)
         self._credit.setOpenExternalLinks(True)
         self._credit.setCursor(Qt.CursorShape.PointingHandCursor)
-        root.addWidget(self._credit, 0, Qt.AlignmentFlag.AlignHCenter)
+        credit_row.addWidget(self._credit, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.donate_btn = LucideIconButton(
+            "donate", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
+        )
+        self.donate_btn.setToolTip("Support Shazify — Donate")
+        self.donate_btn.setAccessibleName("Donate")
+        self.donate_btn.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.06);border:none;"
+            f"border-radius:{LUCIDE_HIT_SM // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+        self.donate_btn.clicked.connect(self.donate_requested.emit)
+        credit_row.addWidget(self.donate_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        credit_row.addStretch(1)
+        root.addLayout(credit_row)
         root.addSpacing(SPACE_MD)
 
         self._progress = ProgressLine()
@@ -1922,6 +2053,66 @@ class PreviewPanel(QFrame):
         for w in (self._title, self._artist, self._link, self._status, self.auto_btn):
             w.setMaximumWidth(avail)
 
+    def clear_now_playing(self) -> None:
+        """Reset to idle empty state — no stale title, link, or cover."""
+        self._has_track = False
+        self._track_url = ""
+        self._cover_url = ""
+        self._link.setText("")
+        self._link.setToolTip("")
+        self._link.hide()
+        self._year.setText("")
+        self._year.setToolTip("")
+        self._year.hide()
+        self._cover.set_image(None)
+        self.set_playing(False)
+        self.set_progress(0)
+        # Restore Spotify status copy for the right sidebar empty chrome.
+        self.set_spotify_status(getattr(self, "_spotify_state", "offline") or "offline")
+        # Keep action buttons enabled so “nothing playing” handlers can respond.
+
+    def set_spotify_status(
+        self,
+        state: str,
+        *,
+        title: str = "",
+        artist: str = "",
+    ) -> None:
+        """Right-sidebar Spotify listen status (offline / idle / listening / denied)."""
+        state = (state or "offline").strip().lower()
+        if state not in ("offline", "idle", "listening", "denied"):
+            state = "offline"
+        self._spotify_state = state
+        # While a real track is on the panel, keep its meta — status is for empty chrome.
+        if self._has_track and state == "listening":
+            return
+        if state == "listening":
+            # Listening without a filled track yet — soft placeholder until show_track.
+            if not self._has_track:
+                self._title.setText((title or "Now playing").strip() or "Now playing")
+                self._artist.setText(
+                    (artist or "").strip() or "Listening from Spotify"
+                )
+            return
+        if state == "denied":
+            self._title.setText("Can’t read Spotify")
+            if sys.platform == "win32":
+                self._artist.setText(
+                    "Play something in the Spotify desktop app — Shazify reads it via Windows media controls."
+                )
+            else:
+                self._artist.setText(
+                    "Allow Accessibility / Automation so Shazify can follow playback."
+                )
+        elif state == "idle":
+            self._title.setText("Spotify is open")
+            self._artist.setText("Play a track — we’ll pick it up right away.")
+        else:
+            self._title.setText("Spotify isn’t running")
+            self._artist.setText(
+                "Open Spotify and play anything — Shazify notices automatically."
+            )
+
     def show_track(
         self,
         title: str,
@@ -1931,13 +2122,20 @@ class PreviewPanel(QFrame):
         track_url: str = "",
     ) -> None:
         cover_url = (cover_url or "").strip()
+        title = (title or "").strip()
+        artists = (artists or "").strip()
+        track_url = (track_url or "").strip()
+        # Empty payload → idle chrome (never leave a previous track visible).
+        if not title and not track_url and not cover_url:
+            self.clear_now_playing()
+            return
         # Only clear art when the URL actually changes (or disappears).
         if not cover_url:
             self._cover.set_image(None)
         elif cover_url != self._cover_url:
             self._cover.set_image(None)
         self._cover_url = cover_url
-        self._track_url = (track_url or "").strip()
+        self._track_url = track_url
         self._title.setText(title or self.EMPTY_TITLE)
         self._artist.setText(artists or self.EMPTY_HINT)
         if self._track_url:
@@ -2320,13 +2518,14 @@ class QueueRow(_CoverFadeMixin, QWidget):
 
 
 class HistoryRow(_CoverFadeMixin, QWidget):
-    """Downloaded track in History — cover fade, click-to-play, context-menu remove."""
+    """Local/download track row — cover fade, click-to-play, like, context menu."""
 
     played = None  # callable(self)
     removed = None  # callable(self)
+    liked = None  # callable(self, liked: bool)
     # callable(QMenu, self) — host fills "Add to Playlist" submenu
     playlist_menu = None
-    remove_label = "Remove from History"
+    remove_label = "Remove from Downloads"
     ROW_H = 68
 
     def __init__(
@@ -2411,16 +2610,27 @@ class HistoryRow(_CoverFadeMixin, QWidget):
         self._playing_chip.hide()
         grid.addWidget(self._playing_chip, 0, 3, 2, 1, Qt.AlignmentFlag.AlignVCenter)
 
+        self._like = LucideIconButton(
+            "heart", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
+        )
+        self._like.setCheckable(True)
+        self._like.setToolTip("Like")
+        self._like.setAccessibleName("Like")
+        self._like.clicked.connect(self._emit_liked)
+        grid.addWidget(self._like, 0, 4, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+
         self._more = LucideIconButton(
             "more-horizontal", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
         )
         self._more.setToolTip("More")
         self._more.clicked.connect(lambda: self._show_context_menu())
-        grid.addWidget(self._more, 0, 4, 2, 1, Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(self._more, 0, 5, 2, 1, Qt.AlignmentFlag.AlignVCenter)
 
+        self.liked = None  # optional callback(row, liked: bool)
         if cover_url:
             self.set_cover_url(cover_url)
         self.set_playing(False)
+        self.set_liked(False)
 
     def sizeHint(self) -> QSize:
         return QSize(320, self.ROW_H)
@@ -2491,9 +2701,35 @@ class HistoryRow(_CoverFadeMixin, QWidget):
         if callable(self.removed):
             self.removed(self)
 
+    def set_liked(self, liked: bool) -> None:
+        on = bool(liked)
+        self._like.setChecked(on)
+        self._like.setToolTip("Remove from Liked Songs" if on else "Add to Liked Songs")
+        self._like.setStyleSheet(
+            "QPushButton{"
+            f"background:{'rgba(255,255,255,0.18)' if on else 'transparent'};"
+            "border:none;"
+            f"border-radius:{LUCIDE_HIT_SM // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+
+    def is_liked(self) -> bool:
+        return bool(self._like.isChecked())
+
+    def _emit_liked(self, checked: bool = False) -> None:
+        on = bool(self._like.isChecked()) if checked is False else bool(checked)
+        # QPushButton checkable already toggled; sync tooltip/style.
+        self.set_liked(self._like.isChecked())
+        if callable(self.liked):
+            self.liked(self, self._like.isChecked())
+
 
 class PlayerBar(QFrame):
-    """Glass bottom player — track meta, transport, volume."""
+    """Floating liquid-glass player — Spotify-style 3-column item positions.
+
+    Left meta · center transport+timeline (true middle) · right utilities.
+    Shape/glass stay Shazify; only layout / responsive positions follow Spotify.
+    """
 
     play_toggled = pyqtSignal()
     previous_clicked = pyqtSignal()
@@ -2501,10 +2737,21 @@ class PlayerBar(QFrame):
     seek_requested = pyqtSignal(float)  # 0..1
     repeat_mode_changed = pyqtSignal(str)  # off | list | one
     soft_switch_changed = pyqtSignal(bool)
+    like_toggled = pyqtSignal(bool)
     reveal_track_requested = pyqtSignal()
     volume_changed = pyqtSignal(float)  # 0..1
 
     HEIGHT = 92
+    # Fill the pill height (minus equal inset) — square art, nests with RADIUS_PLAYER.
+    ART_PAD = SPACE_SM  # 8 — matches left inset so cover radius reads with the pill
+    ART = HEIGHT - 2 * ART_PAD  # 76
+    ART_RADIUS = float(max(10, RADIUS_PLAYER - ART_PAD))  # 18 — outer 26 − pad 8
+    # Breakpoints for meta / volume density (center stays centered throughout).
+    BREAK_WIDE = 900
+    BREAK_MID = 700
+    CENTER_W_WIDE = 420
+    CENTER_W_MID = 360
+    CENTER_W_NARROW = 300
     _REPEAT_CYCLE = ("list", "one", "off")
 
     def __init__(self, parent: QWidget | None = None):
@@ -2514,56 +2761,76 @@ class PlayerBar(QFrame):
         self._repeat_mode = "list"
         self._soft_switch = False
         self._cover_image = None
+        self._cover_url = ""
+        self._mode = ""
+        self._position_ms = 0
+        self._duration_ms = 0
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(
-            "QFrame#PlayerBar{"
-            f"background:{BG_PLAYER};"
-            "border:none;"
-            f"border-radius:{RADIUS_GLASS}px;}}"
+            "QFrame#PlayerBar{background:transparent;border:none;}"
             f"QLabel{{background:transparent;color:{TEXT_PRIMARY};}}"
         )
-        root = QVBoxLayout(self)
-        root.setContentsMargins(SPACE_LG, SPACE_MD, SPACE_LG, SPACE_MD)
-        root.setSpacing(0)
+        self._root = QHBoxLayout(self)
+        # Left pad = ART_PAD so cover sits flush with the pill’s vertical inset.
+        self._root.setContentsMargins(self.ART_PAD, self.ART_PAD, INSET_PANEL, self.ART_PAD)
+        self._root.setSpacing(SPACE_MD)
 
-        row = QHBoxLayout()
-        row.setSpacing(SPACE_MD)
-        row.setContentsMargins(0, 0, 0, 0)
-
+        # —— Left: cover + meta (flex; content left-anchored) ——
+        self._left_host = QWidget(self)
+        self._left_host.setMinimumWidth(120)
+        left = QHBoxLayout(self._left_host)
+        left.setSpacing(SPACE_MD)
+        left.setContentsMargins(0, 0, 0, 0)
         self._art = QLabel()
-        self._art.setFixedSize(48, 48)
-        self._art.setStyleSheet(
-            f"QLabel{{background:rgba(255,255,255,0.08);border-radius:{RADIUS_COVER}px;}}"
-        )
-        row.addWidget(self._art, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._art.setFixedSize(self.ART, self.ART)
+        self._art.setStyleSheet("QLabel{background:transparent;border:none;}")
+        self._art.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        left.addWidget(self._art, 0, Qt.AlignmentFlag.AlignVCenter)
         self._set_art_placeholder()
 
         self._meta = QFrame(self)
         self._meta.setObjectName("playerMeta")
         self._meta.setCursor(Qt.CursorShape.PointingHandCursor)
         self._meta.setStyleSheet("QFrame#playerMeta{background:transparent;border:none;}")
-        self._meta.setToolTip("Show this track in History")
+        self._meta.setToolTip("Show this track in Downloads")
+        self._meta.setMinimumWidth(88)
+        self._meta.setMaximumWidth(240)
         meta = QVBoxLayout(self._meta)
-        meta.setSpacing(SPACE_XS // 2)
-        meta.setContentsMargins(0, 0, SPACE_SM, 0)
+        meta.setSpacing(3)
+        meta.setContentsMargins(0, 2, 0, 2)
         meta.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         self.title = QLabel("Nothing playing")
-        self.title.setFont(ui_font(13, bold=True))
-        self.title.setStyleSheet(f"QLabel{{color:{TEXT_PRIMARY};}}")
+        self.title.setFont(ui_font(14, bold=True))
+        self.title.setStyleSheet(
+            f"QLabel{{color:{TEXT_PRIMARY};letter-spacing:-0.25px;}}"
+        )
         self.title.setWordWrap(False)
-        self.artist = QLabel("Pick a track from History")
-        self.artist.setFont(ui_font(11))
-        self.artist.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};}}")
+        self.artist = QLabel("Pick a track from Downloads or Folders")
+        self.artist.setFont(ui_font(12))
+        self.artist.setStyleSheet(f"QLabel{{color:{TEXT_SECONDARY};}}")
         self.artist.setWordWrap(False)
         meta.addWidget(self.title)
         meta.addWidget(self.artist)
-        row.addWidget(self._meta, 1, Qt.AlignmentFlag.AlignVCenter)
+        left.addWidget(self._meta, 1, Qt.AlignmentFlag.AlignVCenter)
         self._meta.mouseReleaseEvent = self._meta_clicked  # type: ignore[method-assign]
+        left.addStretch(0)
+        self._root.addWidget(self._left_host, 1)
 
-        transport = QHBoxLayout()
-        transport.setSpacing(SPACE_SM)
-        transport.setContentsMargins(0, 0, 0, 0)
-        transport.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        # —— Center: transport over timeline+times (optically centered) ——
+        self._center_host = QWidget(self)
+        self._center_host.setFixedWidth(self.CENTER_W_WIDE)
+        center = QVBoxLayout(self._center_host)
+        center.setSpacing(SPACE_SM)
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+
+        self._transport_host = QWidget(self._center_host)
+        transport = QHBoxLayout(self._transport_host)
+        # Air between circular hits — was SPACE_XS and felt glued together.
+        transport.setSpacing(SPACE_MD + 2)
+        transport.setContentsMargins(SPACE_SM, 0, SPACE_SM, 0)
+        transport.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self.shuffle_btn = LucideIconButton(
             "shuffle", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
         )
@@ -2601,14 +2868,75 @@ class PlayerBar(QFrame):
         self.prev_btn.clicked.connect(self.previous_clicked.emit)
         self.next_btn.clicked.connect(self.next_clicked.emit)
         self.repeat_btn.clicked.connect(self._cycle_repeat)
-        row.addLayout(transport, 0)
+        center.addWidget(self._transport_host, 0, Qt.AlignmentFlag.AlignHCenter)
 
+        # Timeline row: elapsed · scrub · duration (Spotify center cluster).
+        self._timeline_row = QWidget(self._center_host)
+        tl = QHBoxLayout(self._timeline_row)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(SPACE_SM)
+        self._elapsed = QLabel("0:00")
+        self._elapsed.setFont(ui_font(10))
+        self._elapsed.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};}}")
+        self._elapsed.setFixedWidth(34)
+        self._elapsed.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._scrub_host = QWidget(self._timeline_row)
+        self._scrub_host.setMinimumWidth(80)
+        self._scrub_host.setFixedHeight(16)
+        self._scrub_host.setCursor(Qt.CursorShape.PointingHandCursor)
+        scrub_lay = QVBoxLayout(self._scrub_host)
+        scrub_lay.setContentsMargins(0, 5, 0, 5)
+        scrub_lay.setSpacing(0)
+        self.progress = QProgressBar(self._scrub_host)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(4)
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setStyleSheet(
+            "QProgressBar{"
+            "background:rgba(255,255,255,0.16);"
+            "border:none;"
+            "border-radius:2px;"
+            "}"
+            "QProgressBar::chunk{"
+            "background:rgba(255,255,255,0.92);"
+            "border-radius:2px;"
+            "}"
+        )
+        self.progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        scrub_lay.addWidget(self.progress)
+        self._scrub_host.installEventFilter(self)
+        self._duration = QLabel("0:00")
+        self._duration.setFont(ui_font(10))
+        self._duration.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};}}")
+        self._duration.setFixedWidth(34)
+        self._duration.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        tl.addWidget(self._elapsed, 0, Qt.AlignmentFlag.AlignVCenter)
+        tl.addWidget(self._scrub_host, 1, Qt.AlignmentFlag.AlignVCenter)
+        tl.addWidget(self._duration, 0, Qt.AlignmentFlag.AlignVCenter)
+        center.addWidget(self._timeline_row, 0)
+        self._root.addWidget(self._center_host, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # —— Right: volume + menu (flex; content right-anchored) ——
         from PyQt6.QtWidgets import QSlider
 
-        vol_wrap = QHBoxLayout()
-        vol_wrap.setSpacing(SPACE_SM)
-        vol_wrap.setContentsMargins(SPACE_SM, 0, 0, 0)
-        vol_wrap.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self._right_host = QWidget(self)
+        self._right_host.setMinimumWidth(120)
+        right = QHBoxLayout(self._right_host)
+        right.setSpacing(SPACE_SM)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.addStretch(1)
+        self.like_btn = LucideIconButton(
+            "heart", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
+        )
+        self.like_btn.setCheckable(True)
+        self.like_btn.setToolTip("Add to Liked Songs")
+        self.like_btn.clicked.connect(self._on_like_clicked)
+        right.addWidget(self.like_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self._vol_icon = LucideIconButton(
             "volume", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
         )
@@ -2617,7 +2945,7 @@ class PlayerBar(QFrame):
         self.volume.setObjectName("playerVolume")
         self.volume.setRange(0, 100)
         self.volume.setValue(100)
-        self.volume.setFixedWidth(96)
+        self.volume.setFixedWidth(88)
         self.volume.setFixedHeight(28)
         self.volume.setStyleSheet(
             "QSlider::groove:horizontal{height:4px;background:rgba(255,255,255,0.14);border-radius:2px;}"
@@ -2626,96 +2954,169 @@ class PlayerBar(QFrame):
             "QSlider::sub-page:horizontal{background:rgba(255,255,255,0.7);border-radius:2px;}"
         )
         self.volume.valueChanged.connect(lambda v: self.volume_changed.emit(v / 100.0))
-        vol_wrap.addWidget(self._vol_icon, 0, Qt.AlignmentFlag.AlignVCenter)
-        vol_wrap.addWidget(self.volume, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addLayout(vol_wrap, 0)
+        right.addWidget(self._vol_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        right.addWidget(self.volume, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.menu_btn = LucideIconButton(
             "more-horizontal", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
         )
         self.menu_btn.setToolTip("Playback options")
         self.menu_btn.clicked.connect(self._open_options_menu)
-        row.addWidget(self.menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(row, 1)
+        right.addWidget(self.menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._root.addWidget(self._right_host, 1)
 
-        # Timeline sits below controls with clear breathing room (was glued to the edge).
-        progress_wrap = QVBoxLayout()
-        progress_wrap.setContentsMargins(0, SPACE_MD, 0, 0)
-        progress_wrap.setSpacing(0)
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
-        self.progress.setRange(0, 1000)
-        self.progress.setValue(0)
-        self.progress.setStyleSheet(
-            "QProgressBar{background:rgba(255,255,255,0.10);border:none;border-radius:2px;}"
-            "QProgressBar::chunk{background:rgba(255,255,255,0.85);border-radius:2px;}"
-        )
-        self.progress.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.progress.installEventFilter(self)
-        progress_wrap.addWidget(self.progress)
-        root.addLayout(progress_wrap, 0)
         self._scrubbing = False
         self._refresh_repeat_btn()
+        QTimer.singleShot(0, self._apply_width_mode)
 
-    def _set_art_placeholder(self) -> None:
-        side = 48
-        ratio = self.devicePixelRatioF()
-        px = int(side * ratio)
-        canvas = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
-        canvas.fill(QColor(255, 255, 255, 18))
-        p = QPainter(canvas)
-        p.setPen(QColor(255, 255, 255, 70))
-        p.setFont(ui_font(16, bold=True))
-        p.drawText(QRectF(0, 0, px, px), int(Qt.AlignmentFlag.AlignCenter), "♪")
-        p.end()
-        pix = QPixmap.fromImage(canvas)
-        pix.setDevicePixelRatio(ratio)
-        self._art.setPixmap(pix)
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_width_mode()
 
-    def set_cover_image(self, image: QImage | None) -> None:
-        self._cover_image = image if image is not None and not image.isNull() else None
-        if self._cover_image is None:
-            self._set_art_placeholder()
+    def _apply_width_mode(self) -> None:
+        """Spotify-like density: shrink meta/volume; keep center truly centered."""
+        w = self.width()
+        if w >= self.BREAK_WIDE:
+            mode = "wide"
+        elif w >= self.BREAK_MID:
+            mode = "mid"
+        else:
+            mode = "narrow"
+        if mode == self._mode:
             return
-        side = 48
-        ratio = self.devicePixelRatioF()
+        self._mode = mode
+        self.setFixedHeight(self.HEIGHT)
+        if mode == "wide":
+            self._center_host.setFixedWidth(self.CENTER_W_WIDE)
+            self._meta.setMaximumWidth(220)
+            self._left_host.setMinimumWidth(180)
+            self._right_host.setMinimumWidth(180)
+            self.volume.setFixedWidth(88)
+            self.volume.show()
+            self._vol_icon.show()
+        elif mode == "mid":
+            self._center_host.setFixedWidth(self.CENTER_W_MID)
+            self._meta.setMaximumWidth(160)
+            self._left_host.setMinimumWidth(140)
+            self._right_host.setMinimumWidth(140)
+            self.volume.setFixedWidth(64)
+            self.volume.show()
+            self._vol_icon.show()
+        else:
+            self._center_host.setFixedWidth(self.CENTER_W_NARROW)
+            self._meta.setMaximumWidth(110)
+            self._left_host.setMinimumWidth(100)
+            self._right_host.setMinimumWidth(72)
+            self.volume.hide()
+            self._vol_icon.show()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Full width — L/R edges must match sidebar / preview (no horizontal shrink).
+        # Only a hairline top/bottom inset so the soft shadow can sit under the pill.
+        rect = QRectF(self.rect()).adjusted(0.5, 1.0, -0.5, -2.0)
+        r = float(RADIUS_PLAYER)
+        # Soft float shadow under the pill (down only — keeps side edges flush).
+        for i, alpha in ((5, 26), (2, 38)):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, alpha))
+            painter.drawRoundedRect(rect.adjusted(0, i * 0.4, 0, i * 0.5), r, r)
+        # Glass body
+        body = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        body.setColorAt(0.0, QColor(32, 32, 34, 245))
+        body.setColorAt(0.45, QColor(18, 18, 20, 250))
+        body.setColorAt(1.0, QColor(26, 26, 28, 245))
+        painter.setBrush(body)
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+        painter.drawRoundedRect(rect, r, r)
+        # Top specular — liquid glass highlight
+        hi = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + 18))
+        hi.setColorAt(0.0, QColor(255, 255, 255, 22))
+        hi.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(hi)
+        painter.drawRoundedRect(rect.adjusted(1, 1, -1, -rect.height() * 0.45), r, r)
+
+    def _art_rounded_pixmap(self, source: QImage | None) -> QPixmap:
+        """Cover cropped into an Apple-soft rounded square — no square fill bleed."""
+        side = self.ART
+        ratio = max(1.0, self.devicePixelRatioF())
         px = int(side * ratio)
-        scaled = self._cover_image.scaled(
-            px,
-            px,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        left = max(0, (scaled.width() - px) // 2)
-        top = max(0, (scaled.height() - px) // 2)
-        cropped = scaled.copy(left, top, px, px)
+        r = self.ART_RADIUS * ratio
         canvas = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
         canvas.fill(Qt.GlobalColor.transparent)
         p = QPainter(canvas)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.drawImage(0, 0, cropped)
-        mask = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
-        mask.fill(Qt.GlobalColor.transparent)
-        mp = QPainter(mask)
-        mp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        mp.setBrush(QColor(255, 255, 255))
-        mp.setPen(Qt.PenStyle.NoPen)
-        mp.drawRoundedRect(
-            QRectF(0, 0, px, px), RADIUS_COVER * ratio, RADIUS_COVER * ratio
-        )
-        mp.end()
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        p.drawImage(0, 0, mask)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, px, px), r, r)
+        p.setClipPath(path)
+        if source is not None and not source.isNull():
+            scaled = source.scaled(
+                px,
+                px,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            left = max(0, (scaled.width() - px) // 2)
+            top = max(0, (scaled.height() - px) // 2)
+            p.drawImage(0, 0, scaled.copy(left, top, px, px))
+        else:
+            p.fillPath(path, QColor(255, 255, 255, 22))
+            p.setPen(QColor(255, 255, 255, 70))
+            p.setFont(ui_font(14, bold=True))
+            p.drawText(QRectF(0, 0, px, px), int(Qt.AlignmentFlag.AlignCenter), "♪")
         p.end()
         pix = QPixmap.fromImage(canvas)
         pix.setDevicePixelRatio(ratio)
-        self._art.setPixmap(pix)
+        return pix
+
+    def _set_art_placeholder(self) -> None:
+        self._art.setPixmap(self._art_rounded_pixmap(None))
+
+    def set_cover_image(self, image: QImage | None) -> None:
+        self._cover_image = image if image is not None and not image.isNull() else None
+        self._art.setPixmap(self._art_rounded_pixmap(self._cover_image))
+
+    def has_cover(self) -> bool:
+        return self._cover_image is not None and not self._cover_image.isNull()
+
+    def cover_url(self) -> str:
+        return getattr(self, "_cover_url", "") or ""
+
+    def set_cover_url(self, url: str) -> None:
+        self._cover_url = (url or "").strip()
 
     def set_track(self, title: str, artist: str = "") -> None:
         self.title.setText((title or "Track").strip() or "Track")
-        self.artist.setText((artist or "").strip() or "Downloaded")
+        self.artist.setText((artist or "").strip() or "Local file")
+        # Prefer eliding over wrap so the large cover + meta stay one clean line pair.
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.artist.setTextFormat(Qt.TextFormat.PlainText)
+        self._meta.setToolTip(
+            f"{self.title.text()} — {self.artist.text()}"
+            if self.artist.text()
+            else self.title.text()
+        )
+
+    def set_liked(self, liked: bool) -> None:
+        on = bool(liked)
+        self.like_btn.setChecked(on)
+        self.like_btn.setToolTip(
+            "Remove from Liked Songs" if on else "Add to Liked Songs"
+        )
+        self.like_btn.setStyleSheet(
+            "QPushButton{"
+            f"background:{'rgba(255,255,255,0.18)' if on else 'transparent'};"
+            "border:none;"
+            f"border-radius:{LUCIDE_HIT // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+
+    def _on_like_clicked(self) -> None:
+        self.set_liked(self.like_btn.isChecked())
+        self.like_toggled.emit(self.like_btn.isChecked())
 
     def _meta_clicked(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -2729,7 +3130,24 @@ class PlayerBar(QFrame):
         self.play_btn.setAccessibleName("Pause" if playing else "Play")
         self.play_btn.update()
 
-    def set_progress(self, ratio: float) -> None:
+    @staticmethod
+    def _fmt_ms(ms: int) -> str:
+        sec = max(0, int(ms) // 1000)
+        return f"{sec // 60}:{sec % 60:02d}"
+
+    def set_progress(
+        self,
+        ratio: float,
+        *,
+        position_ms: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        if duration_ms is not None:
+            self._duration_ms = max(0, int(duration_ms))
+            self._duration.setText(self._fmt_ms(self._duration_ms))
+        if position_ms is not None:
+            self._position_ms = max(0, int(position_ms))
+            self._elapsed.setText(self._fmt_ms(self._position_ms))
         if self._scrubbing:
             return
         self.progress.setValue(int(max(0.0, min(1.0, ratio)) * 1000))
@@ -2789,7 +3207,7 @@ class PlayerBar(QFrame):
         self.soft_switch_changed.emit(self._soft_switch)
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self.progress:
+        if obj is self._scrub_host:
             et = event.type()
             from PyQt6.QtCore import QEvent
 
@@ -2806,9 +3224,12 @@ class PlayerBar(QFrame):
         return super().eventFilter(obj, event)
 
     def _seek_from_progress(self, x: float) -> None:
-        w = max(1, self.progress.width())
+        w = max(1, self._scrub_host.width())
         ratio = max(0.0, min(1.0, x / w))
         self.progress.setValue(int(ratio * 1000))
+        if self._duration_ms > 0:
+            self._position_ms = int(ratio * self._duration_ms)
+            self._elapsed.setText(self._fmt_ms(self._position_ms))
         self.seek_requested.emit(ratio)
 
 
@@ -2952,13 +3373,12 @@ class SegmentedTabs(QFrame):
             painter.drawRoundedRect(geo, self._PILL_R, self._PILL_R)
 
     def _polish(self) -> None:
-        defaults = ["Queue", "History", "Playlists"]
         for i, btn in enumerate(self._buttons):
             active = i == self._index
             stored = btn.property("baseLabel")
             if not stored:
                 raw = btn.text().split(" · ")[0].strip()
-                stored = raw or (defaults[i] if i < len(defaults) else btn.text())
+                stored = raw or btn.text()
                 btn.setProperty("baseLabel", stored)
             badge = self._badges.get(i, "")
             label = f"{stored} · {badge}" if badge else stored
@@ -2975,17 +3395,33 @@ class SegmentedTabs(QFrame):
 
 
 class SoftNavButton(QPushButton):
-    """Side-nav row — painted radius (macOS QSS on QPushButton stays square)."""
+    """Nav hit — circle in mini rail, soft pill row when the sidebar is expanded."""
+
+    SIZE = 44
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._nav_active = False
+        self._expanded = False
+        self.setFixedSize(self.SIZE, self.SIZE)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setFlat(True)
         self.setStyleSheet("QPushButton{background:transparent;border:none;}")
 
     def set_nav_active(self, on: bool) -> None:
         self._nav_active = bool(on)
+        self.update()
+
+    def set_expanded_chrome(self, on: bool) -> None:
+        self._expanded = bool(on)
+        if self._expanded:
+            self.setMinimumSize(0, 40)
+            self.setMaximumSize(16777215, 44)
+            self.setFixedHeight(40)
+            self.setMinimumWidth(0)
+            self.setMaximumWidth(16777215)
+        else:
+            self.setFixedSize(self.SIZE, self.SIZE)
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -2999,34 +3435,52 @@ class SoftNavButton(QPushButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        r = float(RADIUS_NAV)
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        if self._nav_active:
-            grad = QLinearGradient(rect.topLeft(), rect.topRight())
-            grad.setColorAt(0.0, QColor(70, 70, 70))
-            grad.setColorAt(0.66, QColor(32, 32, 32))
-            painter.setBrush(grad)
-            painter.drawRoundedRect(rect, r, r)
-        elif self.underMouse():
-            painter.setBrush(QColor(255, 255, 255, 14))
-            painter.drawRoundedRect(rect, r, r)
+        if self._expanded:
+            r = float(RADIUS_NAV)
+            if self._nav_active:
+                painter.setBrush(QColor(255, 255, 255, 22))
+                painter.drawRoundedRect(rect, r, r)
+            elif self.underMouse():
+                painter.setBrush(QColor(255, 255, 255, 10))
+                painter.drawRoundedRect(rect, r, r)
+        else:
+            if self._nav_active:
+                painter.setBrush(QColor(255, 255, 255, 28))
+                painter.drawEllipse(rect)
+            elif self.underMouse():
+                painter.setBrush(QColor(255, 255, 255, 12))
+                painter.drawEllipse(rect)
         painter.end()
-        # Children (icon + label) paint themselves; skip QPushButton chrome.
 
 
 class SideNav(QFrame):
-    """Web sidebar — brand, primary nav, Settings/About."""
+    """Glass left rail — mini by default; logo expands to folders + playlists.
+
+    Only this pane can collapse to mini. Width is driven by the shell splitter.
+    """
 
     navigated = pyqtSignal(str)
-    live_clicked = pyqtSignal()  # kept for wire-compat; card removed
+    live_clicked = pyqtSignal()  # wire-compat
+    expanded_changed = pyqtSignal(bool)
+    playlist_opened = pyqtSignal(str)
+    folder_opened = pyqtSignal(str)
+    folder_add_requested = pyqtSignal()
+    folder_remove_requested = pyqtSignal(str)
+    folder_add_all_requested = pyqtSignal(str)  # folder path → add tracks to playlist
+    resize_requested = pyqtSignal(int)  # preferred width after expand/collapse
 
+    RAIL_W = 72
+    EXPANDED_MIN = 220
+    EXPANDED_DEFAULT = 280
+    EXPANDED_MAX = 360
     PRIMARY = (
         ("home", "home", "Home"),
         ("search", "search", "Search"),
-        ("library", "library", "Library"),
+        ("library", "library", "Downloads"),
         ("playlists", "list", "Playlists"),
-        ("downloads", "download", "Downloads"),
+        ("downloads", "download", "Queue"),
     )
     BOTTOM = (
         ("settings", "settings", "Settings"),
@@ -3037,92 +3491,383 @@ class SideNav(QFrame):
         super().__init__(parent)
         self.setObjectName("SideNav")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(220)
         self._active = "home"
+        self._expanded = False
+        self._expanded_width = self.EXPANDED_DEFAULT
         self._buttons: dict[str, SoftNavButton] = {}
+        self._playlist_ids: list[str] = []
+        self._folder_paths: list[str] = []
+        self.setMinimumWidth(self.RAIL_W)
+        self.setMaximumWidth(self.RAIL_W)
         self.setStyleSheet(
             f"QFrame#SideNav{{{GLASS_PANEL_QSS}background:{BG_SIDEBAR};}}"
         )
-        root = QVBoxLayout(self)
-        root.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_MD)
-        root.setSpacing(SPACE_SM)
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(SPACE_SM + 2, SPACE_LG, SPACE_SM + 2, SPACE_LG)
+        self._root.setSpacing(SPACE_SM)
+        self._root.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
-        brand = QHBoxLayout()
-        brand.setSpacing(SPACE_MD)
-        logo_wrap = QLabel()
-        logo_wrap.setFixedSize(35, 35)
-        logo_wrap.setStyleSheet(
-            "QLabel{background:#f7f7f7;border-radius:17px;}"
+        # —— Brand / logo (click toggles mini ↔ expanded) ——
+        self._brand = QWidget(self)
+        brand = QHBoxLayout(self._brand)
+        brand.setContentsMargins(0, 0, 0, 0)
+        brand.setSpacing(SPACE_SM)
+        self._logo = QLabel()
+        self._logo.setFixedSize(40, 40)
+        self._logo.setStyleSheet("QLabel{background:#f5f5f7;border-radius:20px;}")
+        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo.setPixmap(
+            shazify_mark_pixmap(22, ink=QColor(16, 16, 16), tile=False, dpr=3.0)
         )
-        logo_wrap.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Dark mark on light disc
-        logo_wrap.setPixmap(shazify_mark_pixmap(22, ink=QColor(16, 16, 16), tile=False, dpr=3.0))
-        brand.addWidget(logo_wrap, 0, Qt.AlignmentFlag.AlignVCenter)
-        name = QLabel("Shazify")
-        name.setFont(ui_font(22, bold=True))
-        name.setStyleSheet(f"color:{TEXT_PRIMARY};background:transparent;letter-spacing:-0.5px;")
-        brand.addWidget(name, 0, Qt.AlignmentFlag.AlignVCenter)
-        brand.addStretch(1)
-        root.addLayout(brand)
-        root.addSpacing(SPACE_XL)
+        self._logo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._logo.setToolTip("Expand library")
+        self._logo.mouseReleaseEvent = self._logo_clicked  # type: ignore[method-assign]
+        brand.addWidget(self._logo, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._brand_title = QLabel("Library")
+        self._brand_title.setFont(ui_font(TYPE_BRAND, bold=True))
+        self._brand_title.setStyleSheet(
+            f"QLabel{{color:{TEXT_PRIMARY};background:transparent;letter-spacing:-0.3px;}}"
+        )
+        self._brand_title.hide()
+        brand.addWidget(self._brand_title, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._add_folder_btn = LucideIconButton(
+            "plus", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
+        )
+        self._add_folder_btn.setToolTip("Add folder")
+        self._add_folder_btn.setAccessibleName("Add folder")
+        self._add_folder_btn.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.08);border:none;"
+            f"border-radius:{LUCIDE_HIT_SM // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+        self._add_folder_btn.clicked.connect(self.folder_add_requested.emit)
+        self._add_folder_btn.hide()
+        brand.addWidget(self._add_folder_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._collapse_btn = LucideIconButton(
+            "chevron-left", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
+        )
+        self._collapse_btn.setToolTip("Collapse to mini")
+        self._collapse_btn.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.08);border:none;"
+            f"border-radius:{LUCIDE_HIT_SM // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+        self._collapse_btn.clicked.connect(lambda: self.set_expanded(False))
+        self._collapse_btn.hide()
+        brand.addWidget(self._collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._root.addWidget(self._brand, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._root.addSpacing(SPACE_SM)
 
+        # Mini-rail nav only — hidden while Library is expanded (Spotify pattern).
+        self._nav_host = QWidget(self)
+        self._nav_box = QVBoxLayout(self._nav_host)
+        self._nav_box.setSpacing(SPACE_SM)
+        self._nav_box.setContentsMargins(0, 0, 0, 0)
+        self._nav_box.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         for key, icon, label in self.PRIMARY:
             btn = self._make_nav_btn(key, icon, label)
-            root.addWidget(btn)
+            self._nav_box.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
             self._buttons[key] = btn
+        self._root.addWidget(self._nav_host, 0)
 
-        root.addStretch(1)
+        # —— Expanded library body: Folders + Playlists (Spotify status lives on the right) ——
+        self._lib_body = QWidget(self)
+        lib_lay = QVBoxLayout(self._lib_body)
+        lib_lay.setContentsMargins(0, SPACE_SM, 0, 0)
+        lib_lay.setSpacing(SPACE_MD)
+
+        self._folder_section = QWidget(self._lib_body)
+        folder_lay = QVBoxLayout(self._folder_section)
+        folder_lay.setContentsMargins(0, 0, 0, 0)
+        folder_lay.setSpacing(SPACE_SM)
+        self._folder_header = QLabel("Folders")
+        self._folder_header.setFont(ui_font(12, bold=True))
+        self._folder_header.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};padding:0 {SPACE_XS}px;}}"
+        )
+        folder_lay.addWidget(self._folder_header)
+        self.folderList = FadeScrollList()
+        self.folderList.setObjectName("sideFolderList")
+        self.folderList.setSpacing(SPACE_XS)
+        self.folderList.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.folderList.setStyleSheet(
+            "QListWidget{background:transparent;border:none;outline:none;}"
+            "QListWidget::item{background:transparent;border:none;padding:0;}"
+            "QListWidget::item:selected{background:transparent;}"
+            "QListWidget::item:hover{background:transparent;}"
+        )
+        self.folderList.itemClicked.connect(self._on_folder_item)
+        self.folderList.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.folderList.customContextMenuRequested.connect(self._on_folder_menu)
+        folder_lay.addWidget(self.folderList, 1)
+        self._folder_empty = QLabel("Tap + to add a music folder")
+        self._folder_empty.setFont(ui_font(12))
+        self._folder_empty.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};padding:0 {SPACE_XS}px;}}"
+        )
+        self._folder_empty.setWordWrap(True)
+        folder_lay.addWidget(self._folder_empty)
+        lib_lay.addWidget(self._folder_section, 1)
+
+        self._pl_section = QWidget(self._lib_body)
+        pl_lay = QVBoxLayout(self._pl_section)
+        pl_lay.setContentsMargins(0, 0, 0, 0)
+        pl_lay.setSpacing(SPACE_SM)
+        self._pl_header = QLabel("Playlists")
+        self._pl_header.setFont(ui_font(12, bold=True))
+        self._pl_header.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};padding:0 {SPACE_XS}px;}}"
+        )
+        pl_lay.addWidget(self._pl_header)
+        self.playlistList = FadeScrollList()
+        self.playlistList.setObjectName("sidePlaylistList")
+        self.playlistList.setSpacing(SPACE_XS)
+        self.playlistList.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.playlistList.setStyleSheet(
+            "QListWidget{background:transparent;border:none;outline:none;}"
+            "QListWidget::item{background:transparent;border:none;padding:0;}"
+            "QListWidget::item:selected{background:transparent;}"
+            "QListWidget::item:hover{background:transparent;}"
+        )
+        self.playlistList.itemClicked.connect(self._on_playlist_item)
+        pl_lay.addWidget(self.playlistList, 1)
+        self._pl_empty = QLabel("Create a playlist from Downloads or Folders")
+        self._pl_empty.setFont(ui_font(12))
+        self._pl_empty.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};padding:0 {SPACE_XS}px;}}"
+        )
+        self._pl_empty.setWordWrap(True)
+        pl_lay.addWidget(self._pl_empty)
+        lib_lay.addWidget(self._pl_section, 1)
+
+        self._lib_body.hide()
+        self._root.addWidget(self._lib_body, 1)
+
+        self._root.addStretch(1)
+        self._bottom_host = QWidget(self)
+        self._bottom_box = QVBoxLayout(self._bottom_host)
+        self._bottom_box.setSpacing(SPACE_SM)
+        self._bottom_box.setContentsMargins(0, 0, 0, 0)
+        self._bottom_box.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         for key, icon, label in self.BOTTOM:
-            btn = self._make_nav_btn(key, icon, label, small=True)
-            root.addWidget(btn)
+            btn = self._make_nav_btn(key, icon, label)
+            self._bottom_box.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
             self._buttons[key] = btn
+        self._root.addWidget(self._bottom_host, 0)
 
         self._polish()
 
-    def _make_nav_btn(
-        self, key: str, icon: str, label: str, *, small: bool = False
-    ) -> SoftNavButton:
+    def _make_nav_btn(self, key: str, icon: str, label: str) -> SoftNavButton:
         btn = SoftNavButton()
         btn.setObjectName(f"nav_{key}")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn.setMinimumHeight(52 if not small else 48)
-        row = QHBoxLayout(btn)
-        row.setContentsMargins(SPACE_MD, 0, SPACE_MD, 0)
-        row.setSpacing(SPACE_MD)
+        btn.setToolTip(label)
+        btn.setAccessibleName(label)
+        lay = QHBoxLayout(btn)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(SPACE_SM)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         glyph = LucideIconButton(
             icon, btn, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
         )
         glyph.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         glyph.setStyleSheet("QPushButton{background:transparent;border:none;}")
         glyph.setObjectName(f"navIcon_{key}")
-        row.addWidget(glyph, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(glyph, 0, Qt.AlignmentFlag.AlignVCenter)
         text = QLabel(label)
         text.setObjectName(f"navLabel_{key}")
-        text.setFont(ui_font(14 if small else 16, bold=True))
+        text.setFont(ui_font(TYPE_NAV, bold=False))
         text.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text.setStyleSheet("QLabel{background:transparent;}")
-        row.addWidget(text, 1, Qt.AlignmentFlag.AlignVCenter)
+        text.setStyleSheet(f"QLabel{{background:transparent;color:{TEXT_MUTED};}}")
+        text.hide()
+        lay.addWidget(text, 1, Qt.AlignmentFlag.AlignVCenter)
         btn.setProperty("navIcon", glyph)
         btn.setProperty("navLabel", text)
         btn.clicked.connect(lambda _=False, k=key: self._activate(k))
         return btn
 
+    def _logo_clicked(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.set_expanded(not self._expanded)
+            return
+        QLabel.mouseReleaseEvent(self._logo, event)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, on: bool) -> None:
+        on = bool(on)
+        if on == self._expanded:
+            if on:
+                self.resize_requested.emit(
+                    max(self.EXPANDED_MIN, min(self._expanded_width, self.EXPANDED_MAX))
+                )
+            return
+        self._expanded = on
+        if on:
+            self.setMinimumWidth(self.EXPANDED_MIN)
+            self.setMaximumWidth(self.EXPANDED_MAX)
+            w = max(self.EXPANDED_MIN, min(self._expanded_width, self.EXPANDED_MAX))
+            self.resize_requested.emit(w)
+            self._logo.setToolTip("Collapse library")
+        else:
+            if self.width() > self.RAIL_W + 8:
+                self._expanded_width = self.width()
+            self.setMinimumWidth(self.RAIL_W)
+            self.setMaximumWidth(self.RAIL_W)
+            self.resize_requested.emit(self.RAIL_W)
+            self._logo.setToolTip("Expand library")
+        self._apply_expanded_chrome()
+        self.expanded_changed.emit(on)
+        self._polish()
+
+    def remember_width(self, width: int) -> None:
+        """Called by the shell while the user drags the splitter."""
+        if self._expanded and width >= self.EXPANDED_MIN:
+            self._expanded_width = max(
+                self.EXPANDED_MIN, min(int(width), self.EXPANDED_MAX)
+            )
+
+    def set_playlists(self, playlists: list[dict]) -> None:
+        """Refresh playlists: [{id, name, track_count, cover?}]."""
+        self.playlistList.clear()
+        self._playlist_ids = []
+        items = playlists or []
+        self._pl_empty.setVisible(not items)
+        self.playlistList.setVisible(bool(items))
+        for pl in items:
+            pid = (pl.get("id") or "").strip()
+            name = (pl.get("name") or "Playlist").strip() or "Playlist"
+            count = int(pl.get("track_count") or 0)
+            cover = pl.get("cover_image")
+            row = SideLibraryRow(name, count, kind="playlist", cover_image=cover)
+            item = QListWidgetItem(self.playlistList)
+            item.setData(Qt.ItemDataRole.UserRole, pid)
+            item.setToolTip(name)
+            item.setSizeHint(row.sizeHint())
+            self.playlistList.addItem(item)
+            self.playlistList.setItemWidget(item, row)
+            self._playlist_ids.append(pid)
+
+    def set_folders(self, folders: list[dict]) -> None:
+        """Refresh folders: [{path, name, track_count}]."""
+        self.folderList.clear()
+        self._folder_paths = []
+        items = folders or []
+        self._folder_empty.setVisible(not items)
+        self.folderList.setVisible(bool(items))
+        for folder in items:
+            path = (folder.get("path") or "").strip()
+            if not path:
+                continue
+            name = (folder.get("name") or os.path.basename(path) or path).strip()
+            count = int(folder.get("track_count") or 0)
+            row = SideLibraryRow(name, count, kind="folder")
+            item = QListWidgetItem(self.folderList)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            item.setSizeHint(row.sizeHint())
+            self.folderList.addItem(item)
+            self.folderList.setItemWidget(item, row)
+            self._folder_paths.append(path)
+
+    def _on_playlist_item(self, item: QListWidgetItem) -> None:
+        pid = (item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if pid:
+            self.playlist_opened.emit(pid)
+
+    def _on_folder_item(self, item: QListWidgetItem) -> None:
+        path = (item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if path:
+            self.folder_opened.emit(path)
+
+    def _on_folder_menu(self, pos) -> None:
+        item = self.folderList.itemAt(pos)
+        if item is None:
+            return
+        path = (item.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not path:
+            return
+        menu = make_app_menu(self)
+        add_all = QAction(lucide_icon("plus"), "Add all to playlist…", menu)
+        add_all.triggered.connect(
+            lambda _=False, p=path: self.folder_add_all_requested.emit(p)
+        )
+        menu.addAction(add_all)
+        menu.addSeparator()
+        remove = QAction(lucide_icon("x"), "Remove folder", menu)
+        remove.triggered.connect(
+            lambda _=False, p=path: self.folder_remove_requested.emit(p)
+        )
+        menu.addAction(remove)
+        popup_menu(menu, self.folderList.mapToGlobal(pos), host=self)
+
+    def _apply_expanded_chrome(self) -> None:
+        on = self._expanded
+        self._brand_title.setVisible(on)
+        self._add_folder_btn.setVisible(on)
+        self._collapse_btn.setVisible(on)
+        self._lib_body.setVisible(on)
+        # Spotify Your Library: no duplicate nav icons while expanded.
+        self._nav_host.setVisible(not on)
+        self._bottom_host.setVisible(not on)
+        self._root.setAlignment(
+            Qt.AlignmentFlag.AlignTop
+            if on
+            else (Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        )
+        self._root.setContentsMargins(
+            SPACE_SM if on else SPACE_SM + 2,
+            SPACE_LG,
+            SPACE_SM if on else SPACE_SM + 2,
+            SPACE_LG,
+        )
+        for btn in self._buttons.values():
+            btn.set_expanded_chrome(False)
+            label = btn.property("navLabel")
+            if isinstance(label, QLabel):
+                label.hide()
+            lay = btn.layout()
+            if lay is not None:
+                lay.setContentsMargins(0, 0, 0, 0)
+                lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._root.setAlignment(
+            self._brand,
+            Qt.AlignmentFlag.AlignLeft if on else Qt.AlignmentFlag.AlignHCenter,
+        )
+
     def set_version(self, text: str) -> None:
-        """No-op — version chip removed from the side nav."""
         return
 
     def set_live_active(self, on: bool) -> None:
-        """No-op — Live card removed; Auto-download lives on the preview panel."""
+        # Kept for wire-compat; Spotify status lives on the right preview panel.
+        return
+
+    def set_spotify_status(
+        self,
+        state: str,
+        *,
+        title: str = "",
+        artist: str = "",
+    ) -> None:
+        # Legacy no-op — host routes status to PreviewPanel instead.
         return
 
     def set_active(self, key: str) -> None:
-        if key in self._buttons:
+        if key in self._buttons or key == "settings":
             self._active = key
             self._polish()
 
     def _activate(self, key: str) -> None:
-        if key in ("settings", "about", "search"):
+        if key == "about":
+            self.navigated.emit(key)
+            return
+        if key == "search":
             self.navigated.emit(key)
             return
         self._active = key
@@ -3131,36 +3876,267 @@ class SideNav(QFrame):
 
     def _polish(self) -> None:
         for key, btn in self._buttons.items():
-            active = key == self._active
-            btn.set_nav_active(active)
-            label = btn.property("navLabel")
-            if isinstance(label, QLabel):
-                if active:
-                    label.setStyleSheet(
-                        f"QLabel{{background:transparent;color:{TEXT_PRIMARY};font-weight:650;}}"
-                    )
+            btn.set_nav_active(key == self._active)
+
+
+class SpotifyListenCard(QFrame):
+    """Expanded-sidebar listening status — idle illustration or now-playing."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("spotifyListenCard")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._state = "offline"
+        self.setStyleSheet(
+            "QFrame#spotifyListenCard{"
+            "background:rgba(255,255,255,0.04);"
+            f"border:none;border-radius:{RADIUS_ROW}px;}}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(SPACE_SM + 2, SPACE_SM + 2, SPACE_SM + 2, SPACE_SM + 2)
+        lay.setSpacing(SPACE_SM)
+
+        self._art = QLabel()
+        self._art.setFixedHeight(72)
+        self._art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._art.setStyleSheet("QLabel{background:transparent;}")
+        lay.addWidget(self._art)
+
+        self._title = QLabel("Spotify isn’t running")
+        self._title.setFont(ui_font(13, bold=True))
+        self._title.setWordWrap(True)
+        self._title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._title.setStyleSheet(
+            f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}"
+        )
+        lay.addWidget(self._title)
+
+        self._hint = QLabel(
+            "Open Spotify and play anything — Shazify notices automatically."
+        )
+        self._hint.setFont(ui_font(11))
+        self._hint.setWordWrap(True)
+        self._hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._hint.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
+        )
+        lay.addWidget(self._hint)
+        self._paint_idle_art()
+
+    def state(self) -> str:
+        return self._state
+
+    def set_status(
+        self,
+        state: str,
+        *,
+        title: str = "",
+        artist: str = "",
+    ) -> None:
+        state = (state or "offline").strip().lower()
+        if state not in ("offline", "idle", "listening", "denied"):
+            state = "offline"
+        self._state = state
+        if state == "listening":
+            self._title.setText((title or "Now playing").strip() or "Now playing")
+            self._hint.setText(
+                (artist or "").strip() or "Listening from Spotify"
+            )
+            self._paint_live_art()
+        elif state == "denied":
+            self._title.setText("Can’t read Spotify")
+            if sys.platform == "win32":
+                self._hint.setText(
+                    "Play something in the Spotify desktop app — Shazify reads it via Windows media controls."
+                )
+            else:
+                self._hint.setText(
+                    "Allow Accessibility / Automation so Shazify can follow playback."
+                )
+            self._paint_idle_art()
+        elif state == "idle":
+            self._title.setText("Spotify is open")
+            self._hint.setText("Play a track — we’ll pick it up right away.")
+            self._paint_idle_art()
+        else:
+            self._title.setText("Spotify isn’t running")
+            self._hint.setText(
+                "Open Spotify and play anything — Shazify notices automatically."
+            )
+            self._paint_idle_art()
+
+    def _paint_idle_art(self) -> None:
+        ratio = max(1.0, self.devicePixelRatioF())
+        w, h = int(160 * ratio), int(72 * ratio)
+        canvas = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Soft concentric discs — calm “waiting” illustration, not a brand mark.
+        cx, cy = w * 0.5, h * 0.52
+        for i, (rad, alpha) in enumerate(
+            ((28 * ratio, 28), (20 * ratio, 48), (12 * ratio, 90))
+        ):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, alpha))
+            p.drawEllipse(QPointF(cx, cy), rad, rad)
+        # Quiet waveform ticks
+        p.setPen(QPen(QColor(255, 255, 255, 70), max(1.5, 1.6 * ratio)))
+        base_y = cy + 22 * ratio
+        for i, ht in enumerate((6, 12, 8, 16, 10, 14, 7)):
+            x = cx - 24 * ratio + i * 8 * ratio
+            p.drawLine(
+                QPointF(x, base_y - ht * ratio * 0.5),
+                QPointF(x, base_y + ht * ratio * 0.5),
+            )
+        p.end()
+        pix = QPixmap.fromImage(canvas)
+        pix.setDevicePixelRatio(ratio)
+        self._art.setPixmap(pix)
+
+    def _paint_live_art(self) -> None:
+        ratio = max(1.0, self.devicePixelRatioF())
+        w, h = int(160 * ratio), int(72 * ratio)
+        canvas = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = w * 0.5, h * 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 36))
+        p.drawEllipse(QPointF(cx, cy), 26 * ratio, 26 * ratio)
+        p.setBrush(QColor(255, 255, 255, 210))
+        # Play triangle
+        tri = QPainterPath()
+        tri.moveTo(cx - 5 * ratio, cy - 10 * ratio)
+        tri.lineTo(cx - 5 * ratio, cy + 10 * ratio)
+        tri.lineTo(cx + 12 * ratio, cy)
+        tri.closeSubpath()
+        p.drawPath(tri)
+        p.end()
+        pix = QPixmap.fromImage(canvas)
+        pix.setDevicePixelRatio(ratio)
+        self._art.setPixmap(pix)
+
+
+class SideLibraryRow(QWidget):
+    """Compact Spotify-style library row — cover + title + Playlist/Folder · N."""
+
+    COVER = 48
+
+    def __init__(
+        self,
+        name: str,
+        track_count: int = 0,
+        *,
+        kind: str = "playlist",
+        cover_image: QImage | None = None,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setObjectName("sideLibraryRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(56)
+        self._kind = (kind or "playlist").strip().lower() or "playlist"
+        self.setStyleSheet(
+            "QWidget#sideLibraryRow{background:transparent;border:none;}"
+            "QWidget#sideLibraryRow:hover{background:rgba(255,255,255,0.06);"
+            f"border-radius:{RADIUS_ROW}px;}}"
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(SPACE_XS, SPACE_XS, SPACE_SM, SPACE_XS)
+        row.setSpacing(SPACE_SM)
+        self._art = QLabel()
+        self._art.setFixedSize(self.COVER, self.COVER)
+        self._art.setStyleSheet("QLabel{background:transparent;border:none;}")
+        self._set_art(cover_image)
+        row.addWidget(self._art, 0, Qt.AlignmentFlag.AlignVCenter)
+        text = QVBoxLayout()
+        text.setContentsMargins(0, 0, 0, 0)
+        text.setSpacing(2)
+        title = QLabel(name)
+        title.setFont(ui_font(13, bold=True))
+        title.setStyleSheet(f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}")
+        title.setWordWrap(False)
+        text.addWidget(title)
+        label = "Folder" if self._kind == "folder" else "Playlist"
+        sub = label if track_count <= 0 else f"{label} · {track_count}"
+        hint = QLabel(sub)
+        hint.setFont(ui_font(11))
+        hint.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        text.addWidget(hint)
+        row.addLayout(text, 1)
+
+    def _set_art(self, image: QImage | None) -> None:
+        side = self.COVER
+        ratio = max(1.0, self.devicePixelRatioF())
+        px = int(side * ratio)
+        r = 6.0 * ratio
+        canvas = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, px, px), r, r)
+        p.setClipPath(path)
+        if image is not None and not image.isNull():
+            scaled = image.scaled(
+                px,
+                px,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            left = max(0, (scaled.width() - px) // 2)
+            top = max(0, (scaled.height() - px) // 2)
+            p.drawImage(0, 0, scaled.copy(left, top, px, px))
+        else:
+            p.fillPath(path, QColor(255, 255, 255, 18))
+            p.setPen(QColor(255, 255, 255, 70))
+            p.setFont(ui_font(14, bold=True))
+            glyph = "📁" if self._kind == "folder" else "♪"
+            # Prefer drawn folder mark without emoji when possible.
+            if self._kind == "folder":
+                icon = lucide_icon("folder", size=int(18 * ratio))
+                pix = icon.pixmap(int(18 * ratio), int(18 * ratio))
+                if not pix.isNull():
+                    x = (px - pix.width()) // 2
+                    y = (px - pix.height()) // 2
+                    p.drawPixmap(x, y, pix)
                 else:
-                    label.setStyleSheet(
-                        f"QLabel{{background:transparent;color:{TEXT_SECONDARY};}}"
+                    p.drawText(
+                        QRectF(0, 0, px, px), int(Qt.AlignmentFlag.AlignCenter), glyph
                     )
+            else:
+                p.drawText(
+                    QRectF(0, 0, px, px), int(Qt.AlignmentFlag.AlignCenter), glyph
+                )
+        p.end()
+        pix = QPixmap.fromImage(canvas)
+        pix.setDevicePixelRatio(ratio)
+        self._art.setPixmap(pix)
+
+    def sizeHint(self) -> QSize:
+        return QSize(200, 56)
 
 
 class HomeHero(QFrame):
-    """Full-bleed cover banner — left gradient, title, Play / heart / more, dots."""
+    """Full-bleed cover banner — one loud title, quiet chrome (Music hierarchy)."""
 
     play_requested = pyqtSignal()
-    add_queue_requested = pyqtSignal()
+    like_toggled = pyqtSignal(bool)
+    add_queue_requested = pyqtSignal()  # compat
     open_downloads = pyqtSignal()
     slide_changed = pyqtSignal(int)
 
-    RADIUS = 24
-    HEIGHT = 248
+    RADIUS = 22
+    HEIGHT = 260
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("homeHero")
         self.setMinimumHeight(self.HEIGHT)
-        self.setMaximumHeight(self.HEIGHT + 28)
+        self.setMaximumHeight(self.HEIGHT + 32)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet("QFrame#homeHero{background:transparent;border:none;}")
         self._cover: QImage | None = None
@@ -3169,23 +4145,25 @@ class HomeHero(QFrame):
         self._slide_count = 1
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(SPACE_2XL, SPACE_2XL, SPACE_2XL, SPACE_XL)
+        root.setContentsMargins(SPACE_3XL, SPACE_2XL, SPACE_2XL, SPACE_XL)
         root.setSpacing(0)
         root.addStretch(1)
 
-        self.hero_title = QLabel("Nothing playing")
-        self.hero_title.setFont(ui_font(34, bold=True))
+        self.hero_title = QLabel("Welcome to Shazify")
+        self.hero_title.setFont(ui_font(TYPE_HERO, bold=True))
         self.hero_title.setWordWrap(True)
         self.hero_title.setStyleSheet(
-            f"color:{TEXT_PRIMARY};background:transparent;"
+            f"color:{TEXT_PRIMARY};background:transparent;letter-spacing:-0.8px;"
         )
         self.hero_title.setAttribute(
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
         root.addWidget(self.hero_title)
 
-        self.hero_sub = QLabel("Play something on Spotify or open your library")
-        self.hero_sub.setFont(ui_font(15))
+        self.hero_sub = QLabel(
+            "Play on Spotify or open a download — this banner follows along."
+        )
+        self.hero_sub.setFont(ui_font(14))
         self.hero_sub.setStyleSheet(
             f"color:{TEXT_SECONDARY};background:transparent;"
         )
@@ -3200,14 +4178,16 @@ class HomeHero(QFrame):
         actions.setSpacing(SPACE_MD)
         actions.setContentsMargins(0, 0, 0, 0)
         self.hero_play = HeroPlayButton(self)
+        self.hero_play.setToolTip("Play this track")
         self.hero_play.clicked.connect(self.play_requested.emit)
         actions.addWidget(self.hero_play, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.hero_add = LucideIconButton(
             "heart", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
         )
-        self.hero_add.setToolTip("Add to queue")
-        self.hero_add.setAccessibleName("Add to queue")
+        self.hero_add.setCheckable(True)
+        self.hero_add.setToolTip("Add to Liked Songs")
+        self.hero_add.setAccessibleName("Like")
         self.hero_add.setStyleSheet(
             "QPushButton{"
             "background:rgba(0,0,0,0.42);"
@@ -3215,16 +4195,24 @@ class HomeHero(QFrame):
             f"border-radius:{LUCIDE_HIT // 2}px;}}"
             "QPushButton:hover{background:rgba(0,0,0,0.55);}"
             "QPushButton:pressed{background:rgba(0,0,0,0.65);}"
+            "QPushButton:checked{background:rgba(255,255,255,0.22);}"
         )
-        self.hero_add.clicked.connect(self.add_queue_requested.emit)
+        self.hero_add.clicked.connect(self._on_like_clicked)
         actions.addWidget(self.hero_add, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.hero_dl = LucideIconButton(
-            "more-horizontal", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
+            "download", self, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
         )
-        self.hero_dl.setToolTip("Downloads")
-        self.hero_dl.setAccessibleName("More")
-        self.hero_dl.setStyleSheet(self.hero_add.styleSheet())
+        self.hero_dl.setToolTip("Open Downloads")
+        self.hero_dl.setAccessibleName("Downloads")
+        self.hero_dl.setStyleSheet(
+            "QPushButton{"
+            "background:rgba(0,0,0,0.42);"
+            "border:none;"
+            f"border-radius:{LUCIDE_HIT // 2}px;}}"
+            "QPushButton:hover{background:rgba(0,0,0,0.55);}"
+            "QPushButton:pressed{background:rgba(0,0,0,0.65);}"
+        )
         self.hero_dl.clicked.connect(self.open_downloads.emit)
         actions.addWidget(self.hero_dl, 0, Qt.AlignmentFlag.AlignVCenter)
         actions.addStretch(1)
@@ -3233,11 +4221,24 @@ class HomeHero(QFrame):
         # Compat aliases used by older wiring / tests
         self.hero_more = self.hero_dl
 
+    def _on_like_clicked(self) -> None:
+        on = bool(self.hero_add.isChecked())
+        self.set_liked(on)
+        self.like_toggled.emit(on)
+        # Keep legacy queue signal unused for new like semantics.
+
+    def set_liked(self, liked: bool) -> None:
+        on = bool(liked)
+        self.hero_add.setChecked(on)
+        self.hero_add.setToolTip(
+            "Remove from Liked Songs" if on else "Add to Liked Songs"
+        )
+
     def set_text(self, title: str, artist: str = "") -> None:
-        self.hero_title.setText((title or "").strip() or "Nothing playing")
+        self.hero_title.setText((title or "").strip() or "Welcome to Shazify")
         self.hero_sub.setText(
             (artist or "").strip()
-            or "Play something on Spotify or open your library"
+            or "Play on Spotify or open a download — this banner follows along."
         )
 
     def cover_url(self) -> str:
@@ -3332,6 +4333,7 @@ class HomeView(QWidget):
     """Web Home — cover hero banner + recently played strip."""
 
     play_requested = pyqtSignal()
+    like_toggled = pyqtSignal(bool)
     add_queue_requested = pyqtSignal()
     open_downloads = pyqtSignal()
     open_library = pyqtSignal()
@@ -3347,6 +4349,7 @@ class HomeView(QWidget):
 
         self.hero = HomeHero(self)
         self.hero.play_requested.connect(self.play_requested.emit)
+        self.hero.like_toggled.connect(self.like_toggled.emit)
         self.hero.add_queue_requested.connect(self.add_queue_requested.emit)
         self.hero.open_downloads.connect(self.open_downloads.emit)
         self.hero.slide_changed.connect(self.hero_slide_changed.emit)
@@ -3360,12 +4363,14 @@ class HomeView(QWidget):
 
         section = QWidget()
         sec = QVBoxLayout(section)
-        sec.setContentsMargins(0, SPACE_XL, 0, SPACE_SM)
-        sec.setSpacing(SPACE_SM)
+        sec.setContentsMargins(0, SPACE_2XL, 0, SPACE_SM)
+        sec.setSpacing(SPACE_MD)
         head = QHBoxLayout()
-        h2 = QLabel("Recently Played")
-        h2.setFont(ui_font(22, bold=True))
-        h2.setStyleSheet(f"color:{TEXT_PRIMARY};background:transparent;")
+        h2 = QLabel("Recent downloads")
+        h2.setFont(ui_font(TYPE_SECTION, bold=True))
+        h2.setStyleSheet(
+            f"color:{TEXT_PRIMARY};background:transparent;letter-spacing:-0.3px;"
+        )
         head.addWidget(h2)
         head.addStretch(1)
         see = QPushButton("See All →")
@@ -3584,3 +4589,331 @@ class PlaylistRow(QWidget):
         if callable(self.menu_actions):
             self.menu_actions(menu, self)
         popup_menu(menu, self.mapToGlobal(pos), host=self)
+
+
+def _try_webengine_view():
+    """Return QWebEngineView class or None if WebEngine isn't usable.
+
+    Must be imported (or AA_ShareOpenGLContexts set) before QApplication —
+    otherwise Qt raises ImportError and donate falls back to the browser.
+    """
+    try:
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
+
+        return QWebEngineView
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("shazify").warning("WebEngine unavailable: %s", exc)
+        return None
+
+
+class _GlassSheetDialog(QDialog):
+    """Frameless single-layer glass sheet — no outer pad / drop-shadow double edge."""
+
+    CARD_W = 420
+
+    def __init__(self, parent: QWidget | None = None, *, title: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle(title or "Shazify")
+        self.setModal(True)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
+        )
+        # One painted surface only — translucent pad + QGraphicsDropShadow
+        # was what made the sheet look double-edged on macOS.
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedWidth(self.CARD_W)
+        self.setStyleSheet(
+            "QDialog{"
+            "background:qlineargradient(x1:0,y1:0,x2:0.2,y2:1,"
+            "stop:0 #1c1c1e, stop:0.55 #101012, stop:1 #080808);"
+            f"border:1px solid rgba(255,255,255,0.10);"
+            f"border-radius:{RADIUS_GLASS}px;}}"
+        )
+
+        self._card = self  # layout host is the dialog itself
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(SPACE_XL, SPACE_LG, SPACE_XL, SPACE_LG)
+        self._lay.setSpacing(SPACE_MD)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._clip_rounded()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._clip_rounded)
+
+    def _clip_rounded(self) -> None:
+        from PyQt6.QtGui import QPainterPath, QRegion
+        from PyQt6.QtCore import QRectF
+
+        if self.width() < 8 or self.height() < 8:
+            return
+        path = QPainterPath()
+        path.addRoundedRect(
+            QRectF(self.rect()), float(RADIUS_GLASS), float(RADIUS_GLASS)
+        )
+        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+    def _make_header(self, title: str) -> QHBoxLayout:
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        label = QLabel(title)
+        label.setFont(ui_font(20, bold=True))
+        label.setStyleSheet(
+            f"QLabel{{color:{TEXT_PRIMARY};background:transparent;letter-spacing:-0.4px;}}"
+        )
+        head.addWidget(label, 1)
+        close_btn = LucideIconButton(
+            "x", self, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH_SM
+        )
+        close_btn.setToolTip("Close")
+        close_btn.setStyleSheet(
+            "QPushButton{background:rgba(255,255,255,0.06);border:none;"
+            f"border-radius:{LUCIDE_HIT_SM // 2}px;}}"
+            "QPushButton:hover{background:rgba(255,255,255,0.14);}"
+        )
+        close_btn.clicked.connect(self.reject)
+        head.addWidget(close_btn, 0)
+        return head
+
+
+class _RoundClipEffect(QGraphicsEffect):
+    """Force WebEngine through an offscreen buffer, then clip to a rounded rect.
+
+    Native QWebEngineView ignores QSS/masks; a graphics effect is what actually
+    rounds it on macOS without killing scroll.
+    """
+
+    def __init__(self, radius: float = 18.0, parent=None):
+        super().__init__(parent)
+        self._radius = float(radius)
+
+    def set_radius(self, radius: float) -> None:
+        self._radius = float(radius)
+        self.update()
+
+    def draw(self, painter: QPainter) -> None:
+        pix, offset = self.sourcePixmap(
+            Qt.CoordinateSystem.DeviceCoordinates,
+            QPoint(),
+            QGraphicsEffect.PixmapPadMode.DeviceCoordinatePad,
+        )
+        if pix.isNull():
+            return
+        dpr = max(1.0, float(pix.devicePixelRatio()))
+        w = pix.width() / dpr
+        h = pix.height() / dpr
+        path = QPainterPath()
+        path.addRoundedRect(0.0, 0.0, w, h, self._radius, self._radius)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.translate(offset)
+        painter.setClipPath(path)
+        painter.drawPixmap(QPointF(0, 0), pix)
+        painter.restore()
+
+
+class _RoundedWebHost(QFrame):
+    """Layout host for QWebEngineView with a real rounded clip effect."""
+
+    def __init__(self, parent: QWidget | None = None, *, radius: int = 18):
+        super().__init__(parent)
+        self.setObjectName("roundedWebHost")
+        self._radius = float(radius)
+        self._web: QWidget | None = None
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "QFrame#roundedWebHost{background:#0a0a0a;border:none;}"
+        )
+        self._clip = _RoundClipEffect(self._radius, self)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+    def set_web(self, web: QWidget) -> None:
+        self._web = web
+        web.setParent(self)
+        web.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        # Effect must live on the WebEngine view itself (native surface).
+        web.setGraphicsEffect(self._clip)
+        self.layout().addWidget(web)
+
+    def set_radius(self, radius: float) -> None:
+        self._radius = float(radius)
+        self._clip.set_radius(self._radius)
+
+
+class DonateWebDialog(_GlassSheetDialog):
+    """Donate sheet with the donatr.ee page embedded (WebEngine)."""
+
+    CARD_W = 520
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        url: str = DONATE_URL,
+        start_in_webview: bool = True,
+    ):
+        super().__init__(parent, title="Support Shazify")
+        self._url = (url or DONATE_URL).strip() or DONATE_URL
+        _ = start_in_webview
+
+        self._lay.setContentsMargins(SPACE_LG, SPACE_MD, SPACE_LG, SPACE_MD)
+        self._lay.setSpacing(SPACE_SM)
+        self._lay.addLayout(self._make_header("Support Shazify"))
+
+        hint = QLabel("Tips keep Shazify independent · secure checkout below")
+        hint.setFont(ui_font(12))
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
+        )
+        self._lay.addWidget(hint)
+
+        self._web_status = QLabel("Loading…")
+        self._web_status.setFont(ui_font(11))
+        self._web_status.setStyleSheet(
+            f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
+        )
+        self._lay.addWidget(self._web_status)
+
+        self._web = None
+        self._web_host = None
+        WebView = _try_webengine_view()
+        if WebView is not None:
+            self._web_host = _RoundedWebHost(self, radius=18)
+            self._web_host.setMinimumHeight(480)
+            self._web_host.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+            self._web = WebView(self._web_host)
+            self._web.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self._web.setAttribute(
+                Qt.WidgetAttribute.WA_AcceptTouchEvents, True
+            )
+            with contextlib.suppress(Exception):
+                self._web.page().setBackgroundColor(QColor(10, 10, 12))
+            self._web_host.set_web(self._web)
+            self._lay.addWidget(self._web_host, 1)
+            self._web.loadStarted.connect(
+                lambda: self._web_status.setText("Loading donate page…")
+            )
+            self._web.loadProgress.connect(self._on_load_progress)
+            self._web.loadFinished.connect(self._on_load_finished)
+            QTimer.singleShot(0, self._load_page)
+            # Tall enough for the page; internal WebEngine scroll handles the rest.
+            self.setMinimumHeight(720)
+            self.resize(self.CARD_W, 760)
+        else:
+            fallback = QLabel(
+                "In-app browser isn’t available in this build.\n"
+                "Open the donate page in your browser instead."
+            )
+            fallback.setWordWrap(True)
+            fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fallback.setFont(ui_font(13))
+            fallback.setStyleSheet(
+                f"QLabel{{color:{TEXT_SECONDARY};background:rgba(255,255,255,0.04);"
+                f"border-radius:{RADIUS_ROW}px;padding:{SPACE_XL}px;}}"
+            )
+            fallback.setMinimumHeight(220)
+            self._lay.addWidget(fallback, 1)
+            self._web_status.setText("WebView unavailable")
+            open_btn = PaintedPillButton(
+                "Open donate page",
+                kind=PaintedPillButton.KIND_SILVER,
+                height=44,
+            )
+            open_btn.clicked.connect(self._open_external)
+            self._lay.addWidget(open_btn)
+
+        open_ext = QPushButton("Open in browser instead")
+        open_ext.setCursor(Qt.CursorShape.PointingHandCursor)
+        open_ext.setFlat(True)
+        open_ext.setFont(ui_font(12))
+        open_ext.setStyleSheet(
+            f"QPushButton{{color:{TEXT_MUTED};background:transparent;border:none;}}"
+            f"QPushButton:hover{{color:{TEXT_PRIMARY};}}"
+        )
+        open_ext.clicked.connect(self._open_external)
+        self._lay.addWidget(open_ext, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _load_page(self) -> None:
+        if self._web is None:
+            return
+        self._web_status.setText(self._url)
+        self._web.setUrl(QUrl(self._url))
+        self._web.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_load_progress(self, percent: int) -> None:
+        if percent < 100:
+            self._web_status.setText(f"Loading… {percent}%")
+
+    def _on_load_finished(self, ok: bool) -> None:
+        if ok:
+            self._web_status.setText("Scroll for more · stays in this window")
+            if self._web is not None:
+                self._web.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._web_status.setText("Couldn’t load — open in browser instead.")
+
+    def _open_external(self) -> None:
+        QDesktopServices.openUrl(QUrl(self._url))
+
+    # Compat for older call sites that flipped a stack page.
+    def _open_webview(self) -> None:
+        self._load_page()
+
+
+class AboutChooserDialog(_GlassSheetDialog):
+    """About entry — choose Donate or project Info."""
+
+    CHOICE_DONATE = "donate"
+    CHOICE_INFO = "info"
+    CARD_W = 400
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent, title="About Shazify")
+        self.choice: str | None = None
+
+        self._lay.addLayout(self._make_header("About Shazify"))
+
+        sub = QLabel(
+            "Built independently by Reza Mohmedi. Pick how you’d like to continue."
+        )
+        sub.setWordWrap(True)
+        sub.setFont(ui_font(13))
+        sub.setStyleSheet(
+            f"QLabel{{color:{TEXT_SECONDARY};background:transparent;}}"
+        )
+        self._lay.addWidget(sub)
+        self._lay.addSpacing(SPACE_SM)
+
+        donate = PaintedPillButton(
+            "Donate",
+            kind=PaintedPillButton.KIND_SILVER,
+            height=44,
+        )
+        donate.setFont(ui_font(14, bold=True))
+        donate.clicked.connect(self._pick_donate)
+        self._lay.addWidget(donate)
+
+        info = PaintedPillButton("Info", height=44)
+        info.setFont(ui_font(14, bold=True))
+        info.clicked.connect(self._pick_info)
+        self._lay.addWidget(info)
+
+    def _pick_donate(self) -> None:
+        self.choice = self.CHOICE_DONATE
+        self.accept()
+
+    def _pick_info(self) -> None:
+        self.choice = self.CHOICE_INFO
+        self.accept()
