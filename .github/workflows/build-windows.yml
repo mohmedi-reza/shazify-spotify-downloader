@@ -47,7 +47,8 @@ jobs:
           PYTHONHASHSEED: "0"
         run: |
           set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
           pyinstaller Shazify.spec
 
       - name: Package

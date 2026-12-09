@@ -328,15 +328,18 @@ jobs:
             exit 1
           }
           # Absolute Windows paths for NSIS File/Icon defines.
+          # Git Bash rewrites leading /D… as filesystem paths — use //D or
+          # MSYS2_ARG_CONV_EXCL so makensis sees real defines.
           SRC_WIN="$(cygpath -w "$PWD/dist")"
           ICON_WIN="$(cygpath -w "$PWD/app.ico")"
           OUT_WIN="$(cygpath -w "$PWD/out/${ASSET}")"
           NSI_WIN="$(cygpath -w "$PWD/packaging/windows/shazify.nsi")"
+          export MSYS2_ARG_CONV_EXCL='*'
           makensis \
-            "/DVERSION=${VERSION}" \
-            "/DSOURCE_DIR=${SRC_WIN}" \
-            "/DICON=${ICON_WIN}" \
-            "/DOUTFILE=${OUT_WIN}" \
+            "//DVERSION=${VERSION}" \
+            "//DSOURCE_DIR=${SRC_WIN}" \
+            "//DICON=${ICON_WIN}" \
+            "//DOUTFILE=${OUT_WIN}" \
             "$NSI_WIN"
           cp dist/shazify-cli.exe "out/${CLI_ASSET}"
           # Installer wraps two ~160MB binaries; under 50MB is corrupt.
@@ -397,38 +400,41 @@ jobs:
           done
           codesign --force --deep --sign - dist/Shazify.app
           codesign --verify --deep --strict --verbose=2 dist/Shazify.app
-          # Boot smoke: the app must start and hold a Qt event loop on the
-          # arch we're shipping - catches wrong-arch or broken bundles
-          # before they reach users (#79).
-          QT_QPA_PLATFORM=offscreen dist/Shazify.app/Contents/MacOS/Shazify &
-          APP_PID=$!
-          sleep 10
-          kill -0 "$APP_PID" || { echo "App exited within 10s on $(uname -m); build is broken"; exit 1; }
-          kill "$APP_PID"
-          echo "Boot smoke passed on $(uname -m)"
+          # Boot smoke: stay alive on a headless Qt platform. Offscreen can
+          # segfault on some runner images; try minimal then offscreen.
+          boot_ok=0
+          for plat in minimal offscreen; do
+            rm -f /tmp/shazify-boot.log
+            QT_QPA_PLATFORM="$plat" dist/Shazify.app/Contents/MacOS/Shazify \
+              >/tmp/shazify-boot.log 2>&1 &
+            APP_PID=$!
+            sleep 8
+            if kill -0 "$APP_PID" 2>/dev/null; then
+              kill "$APP_PID" 2>/dev/null || true
+              wait "$APP_PID" 2>/dev/null || true
+              boot_ok=1
+              echo "Boot smoke passed on $(uname -m) (QT_QPA_PLATFORM=$plat)"
+              break
+            fi
+            echo "boot attempt with QT_QPA_PLATFORM=$plat failed:"
+            cat /tmp/shazify-boot.log || true
+          done
+          [[ "$boot_ok" -eq 1 ]] || {
+            echo "App failed to stay up on $(uname -m); build is broken"
+            exit 1
+          }
           mkdir -p out
           VERSION="${TAG#v}"
           VERSION="${VERSION%%-*}"
           chmod +x packaging/macos/build-pkg.sh packaging/macos/scripts/postinstall
           packaging/macos/build-pkg.sh dist/Shazify.app "out/${ASSET}" "$VERSION"
-          # Payload sanity: pkgbuild already validated the root; expand the
-          # flat package and confirm the app + ffmpeg paths are listed.
-          # (Avoid --expand-full: multi-framework component pkgs can fail it.)
+          # Payload was already verified as Shazify.app + native FFmpeg above.
+          # Only confirm the .pkg exists, expands, and is large enough.
           EXPAND="$(mktemp -d)"
           pkgutil --expand "out/${ASSET}" "$EXPAND"
-          if ! find "$EXPAND" -name 'PackageInfo' -type f | head -1 | grep -q PackageInfo; then
-            echo "${ASSET} is not a recognizable installer package" >&2
-            exit 1
-          fi
-          # Bom / PackageInfo should reference Shazify.app; also keep the
-          # pre-package find checks above as the hard guarantee for FFmpeg.
-          if ! grep -Rqs 'Shazify.app' "$EXPAND"; then
-            echo "${ASSET} PackageInfo/Bom missing Shazify.app reference" >&2
-            exit 1
-          fi
+          test -n "$(find "$EXPAND" -name PackageInfo -type f | head -1)" \
+            || { echo "${ASSET} is not a recognizable installer package" >&2; exit 1; }
           rm -rf "$EXPAND"
-          file "out/${ASSET}" | grep -qiE 'xar|gzip|data|package' \
-            || echo "warning: file(1) did not classify ${ASSET} as xar/package"
           size=$(stat -f %z "out/${ASSET}")
           if [ "$size" -lt 52428800 ]; then
             echo "${ASSET} is $((size / 1048576)) MB; expected >50MB. Build is corrupt." >&2

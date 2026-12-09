@@ -1664,14 +1664,30 @@ class LucideIconButton(QPushButton):
             painter.drawEllipse(P(12, 12), 5.5 * s, 5.5 * s)
             painter.drawEllipse(P(12, 12), 8.5 * s, 8.5 * s)
         elif k == "heart":
-            # lucide:heart
+            # lucide:heart — outline normally, solid fill when liked/checked
             heart = QPainterPath()
             heart.moveTo(P(12, 20))
             heart.cubicTo(P(5, 15), P(3, 11), P(5.5, 7.5))
             heart.cubicTo(P(7.5, 5), P(10.5, 5.5), P(12, 8))
             heart.cubicTo(P(13.5, 5.5), P(16.5, 5), P(18.5, 7.5))
             heart.cubicTo(P(21, 11), P(19, 15), P(12, 20))
-            painter.drawPath(heart)
+            heart.closeSubpath()
+            if self.isChecked():
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 90, 110, alpha))
+                painter.drawPath(heart)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(pen)
+            else:
+                painter.drawPath(heart)
+        elif k == "external-link":
+            # lucide:external-link
+            box = QPainterPath()
+            box.addRoundedRect(QRectF(4 * s, 9 * s, 11 * s, 11 * s), 1.5 * s, 1.5 * s)
+            painter.drawPath(box)
+            painter.drawLine(P(14, 4), P(20, 4))
+            painter.drawLine(P(20, 4), P(20, 10))
+            painter.drawLine(P(12, 12), P(20, 4))
         elif k == "donate":
             # lucide:hand-heart — palm + small heart (donate)
             palm = QPainterPath()
@@ -2481,12 +2497,23 @@ class QueueRow(_CoverFadeMixin, QWidget):
 
     def _on_custom_menu(self, pos) -> None:
         menu = make_app_menu(self)
+        if self.url:
+            copy_link = QAction(lucide_icon("link"), "Copy Spotify link", menu)
+            copy_link.triggered.connect(
+                lambda: QGuiApplication.clipboard().setText(self.url)
+            )
+            menu.addAction(copy_link)
         if callable(self.playlist_menu):
             add = menu.addMenu(lucide_icon("plus"), "Add to Playlist")
             add.setStyleSheet(MENU_QSS)
             self.playlist_menu(add, self)
+        if self.status == "failed" and callable(self.retried):
             menu.addSeparator()
-        remove = QAction(lucide_icon("x"), "Remove", menu)
+            retry = QAction(lucide_icon("rotate-ccw"), "Retry download", menu)
+            retry.triggered.connect(self._emit_retried)
+            menu.addAction(retry)
+        menu.addSeparator()
+        remove = QAction(lucide_icon("x"), "Remove from queue", menu)
         remove.triggered.connect(self._emit_removed)
         menu.addAction(remove)
         popup_menu(menu, self.mapToGlobal(pos), host=self)
@@ -2534,6 +2561,8 @@ class HistoryRow(_CoverFadeMixin, QWidget):
     # callable(QMenu, self) — host fills "Add to Playlist" submenu
     playlist_menu = None
     remove_label = "Remove from Downloads"
+    # When False, Remove runs immediately (e.g. home “Open in Downloads”).
+    confirm_remove = True
     ROW_H = 68
 
     def __init__(
@@ -2691,23 +2720,98 @@ class HistoryRow(_CoverFadeMixin, QWidget):
     def _show_context_menu(self, global_pos=None) -> None:
         self._hold_timer.stop()
         menu = make_app_menu(self)
+
+        if callable(self.played):
+            play = QAction(lucide_icon("play"), "Play", menu)
+            play.triggered.connect(lambda: self.played(self))
+            menu.addAction(play)
+
+        if callable(self.liked):
+            liked = self.is_liked()
+            like = QAction(
+                lucide_icon("heart"),
+                "Remove from Liked Songs" if liked else "Add to Liked Songs",
+                menu,
+            )
+            like.triggered.connect(lambda: self._emit_liked(not self.is_liked()))
+            menu.addAction(like)
+
+        menu.addSeparator()
+
         if callable(self.playlist_menu):
             add = menu.addMenu(lucide_icon("plus"), "Add to Playlist")
             add.setStyleSheet(MENU_QSS)
             self.playlist_menu(add, self)
-            menu.addSeparator()
+
+        menu.addSeparator()
+
+        path = (self.path or "").strip()
+        url = (self.url or "").strip()
+        if url:
+            copy_link = QAction(lucide_icon("link"), "Copy Spotify link", menu)
+            copy_link.triggered.connect(
+                lambda: QGuiApplication.clipboard().setText(url)
+            )
+            menu.addAction(copy_link)
+            open_sp = QAction(lucide_icon("external-link"), "Open in Spotify", menu)
+            open_sp.triggered.connect(
+                lambda: QDesktopServices.openUrl(QUrl(url))
+            )
+            menu.addAction(open_sp)
+        if path:
+            copy_path = QAction(lucide_icon("copy"), "Copy file path", menu)
+            copy_path.triggered.connect(
+                lambda: QGuiApplication.clipboard().setText(path)
+            )
+            menu.addAction(copy_path)
+            if os.path.isfile(path):
+                show = QAction(
+                    lucide_icon("folder"),
+                    "Show in Finder"
+                    if sys.platform == "darwin"
+                    else (
+                        "Show in Explorer"
+                        if sys.platform == "win32"
+                        else "Show in folder"
+                    ),
+                    menu,
+                )
+                show.triggered.connect(lambda: reveal_path_in_os(path))
+                menu.addAction(show)
+
+        menu.addSeparator()
         label = self.remove_label or "Remove"
-        icon_kind = "library" if "Library" in label else "x"
-        remove = QAction(lucide_icon(icon_kind), label, menu)
-        remove.triggered.connect(self._emit_removed)
+        remove = QAction(lucide_icon("x"), label, menu)
+        remove.triggered.connect(self._confirm_and_remove)
         menu.addAction(remove)
+
         if global_pos is None:
             global_pos = self.mapToGlobal(self.rect().center())
         popup_menu(menu, global_pos, host=self)
 
-    def _emit_removed(self) -> None:
+    def _confirm_and_remove(self) -> None:
+        if not bool(getattr(self, "confirm_remove", True)):
+            self._emit_removed(delete_file=False)
+            return
+        path = (self.path or "").strip()
+        has_file = bool(path and os.path.isfile(path))
+        dlg = RemoveTrackDialog(
+            self.window() if self.window() is not None else self,
+            title_text=self.title or "this track",
+            artist_text=self.artist or "",
+            remove_label=self.remove_label or "Remove",
+            offer_delete_file=has_file,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._emit_removed(delete_file=bool(dlg.delete_file))
+
+    def _emit_removed(self, delete_file: bool = False) -> None:
         if callable(self.removed):
-            self.removed(self)
+            try:
+                self.removed(self, delete_file=bool(delete_file))
+            except TypeError:
+                self.removed(self)
 
     def set_liked(self, liked: bool) -> None:
         on = bool(liked)
@@ -2724,12 +2828,16 @@ class HistoryRow(_CoverFadeMixin, QWidget):
     def is_liked(self) -> bool:
         return bool(self._like.isChecked())
 
-    def _emit_liked(self, checked: bool = False) -> None:
-        on = bool(self._like.isChecked()) if checked is False else bool(checked)
-        # QPushButton checkable already toggled; sync tooltip/style.
-        self.set_liked(self._like.isChecked())
+    def _emit_liked(self, checked: bool | None = None) -> None:
+        # Button click already toggled checkable state; menu passes an explicit bool.
+        if checked is None:
+            on = bool(self._like.isChecked())
+        else:
+            on = bool(checked)
+            self._like.setChecked(on)
+        self.set_liked(on)
         if callable(self.liked):
-            self.liked(self, self._like.isChecked())
+            self.liked(self, on)
 
 
 class PlayerBar(QFrame):
@@ -4599,6 +4707,30 @@ class PlaylistRow(QWidget):
         popup_menu(menu, self.mapToGlobal(pos), host=self)
 
 
+def reveal_path_in_os(path: str) -> None:
+    """Reveal a local file in Finder / Explorer / file manager."""
+    path = os.path.abspath((path or "").strip())
+    if not path or not os.path.exists(path):
+        return
+    try:
+        if sys.platform == "darwin":
+            import subprocess
+
+            subprocess.Popen(["open", "-R", path])  # noqa: S603
+        elif sys.platform == "win32":
+            import subprocess
+
+            subprocess.Popen(  # noqa: S603
+                ["explorer", f"/select,{os.path.normpath(path)}"]
+            )
+        else:
+            folder = path if os.path.isdir(path) else os.path.dirname(path)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder or path))
+    except Exception:
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder or path))
+
+
 class _GlassSheetDialog(QDialog):
     """Frameless single-layer glass sheet — no outer pad / drop-shadow double edge."""
 
@@ -4667,6 +4799,102 @@ class _GlassSheetDialog(QDialog):
         close_btn.clicked.connect(self.reject)
         head.addWidget(close_btn, 0)
         return head
+
+
+class RemoveTrackDialog(_GlassSheetDialog):
+    """Confirm remove with an optional soft toggle to also delete the audio file."""
+
+    CARD_W = 400
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        title_text: str = "this track",
+        artist_text: str = "",
+        remove_label: str = "Remove",
+        offer_delete_file: bool = True,
+        default_delete_file: bool = False,
+    ):
+        super().__init__(parent, title="Remove track?")
+        self.delete_file = False
+
+        self._lay.addLayout(self._make_header("Remove track?"))
+
+        track = (title_text or "this track").strip() or "this track"
+        artist = (artist_text or "").strip()
+        sub = QLabel(
+            f"Remove “{track}”"
+            + (f" — {artist}" if artist else "")
+            + " from your library list?"
+        )
+        sub.setWordWrap(True)
+        sub.setFont(ui_font(13))
+        sub.setStyleSheet(
+            f"QLabel{{color:{TEXT_SECONDARY};background:transparent;}}"
+        )
+        self._lay.addWidget(sub)
+
+        self._toggle: ToggleSwitch | None = None
+        if offer_delete_file:
+            row = QFrame()
+            row.setObjectName("softSwitchRow")
+            row.setStyleSheet(
+                "QFrame#softSwitchRow{"
+                "background:rgba(255,255,255,0.06);"
+                f"border-radius:{RADIUS_ROW}px;"
+                "border:1px solid rgba(255,255,255,0.06);}"
+            )
+            row_lay = QHBoxLayout(row)
+            row_lay.setContentsMargins(SPACE_MD, SPACE_MD, SPACE_MD, SPACE_MD)
+            row_lay.setSpacing(SPACE_MD)
+
+            icon = QLabel()
+            icon.setPixmap(lucide_icon("folder", 18).pixmap(18, 18))
+            icon.setFixedSize(22, 22)
+            row_lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            texts = QVBoxLayout()
+            texts.setContentsMargins(0, 0, 0, 0)
+            texts.setSpacing(2)
+            title = QLabel("Also delete file from device")
+            title.setFont(ui_font(13, bold=True))
+            title.setStyleSheet(
+                f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}"
+            )
+            hint = QLabel("Soft switch · permanently removes the audio file")
+            hint.setFont(ui_font(11))
+            hint.setStyleSheet(
+                f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
+            )
+            texts.addWidget(title)
+            texts.addWidget(hint)
+            row_lay.addLayout(texts, 1)
+
+            self._toggle = ToggleSwitch(row)
+            self._toggle.setChecked(bool(default_delete_file))
+            row_lay.addWidget(self._toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._lay.addWidget(row)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(SPACE_SM)
+        cancel = PaintedPillButton("Cancel", height=42)
+        cancel.setFont(ui_font(13, bold=True))
+        cancel.clicked.connect(self.reject)
+        confirm = PaintedPillButton(
+            remove_label or "Remove",
+            kind=PaintedPillButton.KIND_SILVER,
+            height=42,
+        )
+        confirm.setFont(ui_font(13, bold=True))
+        confirm.clicked.connect(self._accept_remove)
+        btns.addWidget(cancel, 1)
+        btns.addWidget(confirm, 1)
+        self._lay.addLayout(btns)
+
+    def _accept_remove(self) -> None:
+        self.delete_file = bool(self._toggle is not None and self._toggle.isChecked())
+        self.accept()
 
 
 def _qr_pixmap(data: str, *, size: int = 200, quiet: int = 2) -> QPixmap:

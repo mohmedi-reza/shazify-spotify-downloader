@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.12.2"
+__version__ = "2.12.3"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
@@ -6847,8 +6847,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 title=title, artist=artist, path=path, url=url, cover_url=cover
             )
             row.played = lambda r, e=entry: self._play_library_entry(e)
-            row.removed = lambda _r: self._navigate_app("library", list_tab=1)
+            row.removed = lambda _r, delete_file=False: self._navigate_app(
+                "library", list_tab=1
+            )
             row.remove_label = "Open in Downloads"
+            row.confirm_remove = False
             row.playlist_menu = self._fill_add_to_playlist_menu
             row.liked = lambda r, on, e=entry: self._set_entry_liked(e, on)
             row.set_liked(self._is_liked_entry(entry))
@@ -7499,7 +7502,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 cover_url=cover,
             )
             row.played = lambda r, e=entry: self._play_library_entry(e)
-            row.removed = lambda r, e=entry: self._remove_history_entry(e)
+            row.removed = lambda r, delete_file=False, e=entry: self._remove_history_entry(
+                e, delete_file=delete_file
+            )
             row.playlist_menu = self._fill_add_to_playlist_menu
             row.liked = lambda r, on, e=entry: self._set_entry_liked(e, on)
             row.set_liked(self._is_liked_entry(entry))
@@ -7599,7 +7604,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 cover_url=cover,
             )
             row.played = lambda r, e=entry: self._play_library_entry(e)
-            row.removed = lambda r, e=entry: self._remove_folder_entry(e)
+            row.removed = lambda r, delete_file=False, e=entry: self._remove_folder_entry(
+                e, delete_file=delete_file
+            )
             row.remove_label = "Remove from Folders"
             row.playlist_menu = self._fill_add_to_playlist_menu
             row.liked = lambda r, on, e=entry: self._set_entry_liked(e, on)
@@ -7613,7 +7620,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._ensure_row_cover(row, cover=cover, url=url, path=path, entry=entry)
         self._sync_folder_playing_ui()
 
-    def _remove_folder_entry(self, entry: dict) -> None:
+    def _remove_folder_entry(self, entry: dict, *, delete_file: bool = False) -> None:
+        if delete_file:
+            self._delete_entry_file(entry)
         tracks = getattr(self, "_folder_tracks", None) or []
         if entry in tracks:
             tracks.remove(entry)
@@ -7621,6 +7630,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._persist_folder_tracks()
             self._sync_side_nav_folders()
             self._render_folders()
+
+    def _delete_entry_file(self, entry: dict) -> None:
+        path = (entry.get("path") or "").strip()
+        if not path or not os.path.isfile(path):
+            return
+        with contextlib.suppress(OSError):
+            os.remove(path)
+            self.set_status("File deleted from device", "info")
 
     def _sync_folder_playing_ui(self) -> None:
         playing = self._playing_entry()
@@ -7636,7 +7653,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             )
             row.set_playing(bool(key) and entry_key == key)
 
-    def _remove_history_entry(self, entry: dict):
+    def _remove_history_entry(self, entry: dict, *, delete_file: bool = False):
+        if delete_file:
+            self._delete_entry_file(entry)
         if entry in self._history:
             idx = self._history.index(entry)
             self._history.remove(entry)
@@ -8027,8 +8046,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 )
                 row.remove_label = "Remove from Playlist"
                 row.played = lambda r, t=track: self._play_playlist_track(t)
-                row.removed = lambda r, t=track, pid=playlist_id: self._remove_from_playlist(
-                    pid, t
+                row.removed = (
+                    lambda r, delete_file=False, t=track, pid=playlist_id: self._remove_from_playlist(
+                        pid, t, delete_file=delete_file
+                    )
                 )
                 row.playlist_menu = self._fill_add_to_playlist_menu
                 row.liked = lambda r, on, t=track: self._set_entry_liked(t, on)
@@ -8050,7 +8071,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.playlistStack.setCurrentIndex(0)
         self._render_playlists()
 
-    def _remove_from_playlist(self, playlist_id: str, track: dict) -> None:
+    def _remove_from_playlist(
+        self, playlist_id: str, track: dict, *, delete_file: bool = False
+    ) -> None:
+        if delete_file:
+            self._delete_entry_file(track)
         pl = self._playlist_by_id(playlist_id)
         if pl is None:
             return

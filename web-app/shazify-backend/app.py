@@ -173,7 +173,7 @@ def index():
     return jsonify(
         {
             "name": "Shazify API",
-            "version": "2.12.2",
+            "version": "2.12.3",
             "mode": "metadata-only",
             "description": "Fetches Spotify metadata. For MP3 downloads, use the desktop app.",
             "endpoints": {

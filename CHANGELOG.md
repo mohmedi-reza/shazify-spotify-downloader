@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.3] - 2026-12-09
+
+### Fixed
+- **Windows Setup packaging** under Git Bash (`//D` defines so makensis sees VERSION/SOURCE_DIR).
+- **macOS release boot smoke** retries `minimal` then `offscreen` (offscreen-only segfault on runners).
+- **Liked Songs heart** paints as a clear heart glyph (filled when liked).
+
+### Added
+- **Track context menu** with Play, Like, playlist, copy link/path, reveal in Finder/Explorer, and a remove confirm dialog with “Also delete file from device” toggle.
+
 ## [2.12.2] - 2026-12-09
 
 ### Changed
@@ -585,7 +595,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.2...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.3...HEAD
+[2.12.3]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.2...v2.12.3
 [2.12.2]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...v2.12.2
 [2.12.1]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.1
 [2.12.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.0
