@@ -1,6 +1,6 @@
 # External API Status
 
-Shazify v2.12.1 uses Spotify's embed page endpoints to fetch playlist and track
+Shazify v2.12.2 uses Spotify's embed page endpoints to fetch playlist and track
 metadata without requiring developer credentials. YouTube (via `yt-dlp`) is used
 for audio downloads, with up to 4 tracks fetched in parallel.
 

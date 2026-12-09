@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.2] - 2026-12-09
+
+### Changed
+- **Donate is a native modal** (no WebView): tabs for USDT ERC-20, PayPal, and بلو بانک card, with logos, copy actions, and QR codes for crypto + PayPal.
+- **macOS `.pkg` sanity check** no longer uses `pkgutil --expand-full` (broke multi-framework component packages in CI).
+
 ## [2.12.1] - 2026-12-09
 
 ### Fixed
@@ -579,8 +585,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...HEAD
-[2.12.1]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.0...v2.12.1
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.2...HEAD
+[2.12.2]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...v2.12.2
+[2.12.1]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.1
 [2.12.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...v2.10.0

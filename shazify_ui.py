@@ -256,8 +256,16 @@ def popup_menu(
 
 
 AUTHOR_URL = "https://github.com/mohmedi-reza"
-DONATE_URL = "https://donatr.ee/mohmedi/"
+DONATE_URL = "https://paypal.me/RezaMohmedi"
 REPO_URL = "https://github.com/mohmedi-reza/shazify-spotify-downloader"
+
+# Support / tip details (shown in DonateDialog — no WebView).
+DONATE_USDT_ADDRESS = "0xf17D34b5E6132D33F3a6ED3c9C2F187d5ea5353B"
+DONATE_USDT_NETWORK = "USDT · ERC-20 (Ethereum)"
+DONATE_PAYPAL_URL = "https://paypal.me/RezaMohmedi"
+DONATE_CARD_NUMBER = "6219861926599977"
+DONATE_CARD_NAME = "Mohmammadreza Mohmedi"
+DONATE_CARD_BANK = "بلو بانک"
 
 # Official Shazam mark (viewBox 0 0 24 24). Circle with S cutouts via evenodd.
 _SHAZAM_PATH = (
@@ -4591,23 +4599,6 @@ class PlaylistRow(QWidget):
         popup_menu(menu, self.mapToGlobal(pos), host=self)
 
 
-def _try_webengine_view():
-    """Return QWebEngineView class or None if WebEngine isn't usable.
-
-    Must be imported (or AA_ShareOpenGLContexts set) before QApplication —
-    otherwise Qt raises ImportError and donate falls back to the browser.
-    """
-    try:
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
-
-        return QWebEngineView
-    except Exception as exc:
-        import logging
-
-        logging.getLogger("shazify").warning("WebEngine unavailable: %s", exc)
-        return None
-
-
 class _GlassSheetDialog(QDialog):
     """Frameless single-layer glass sheet — no outer pad / drop-shadow double edge."""
 
@@ -4647,9 +4638,6 @@ class _GlassSheetDialog(QDialog):
         QTimer.singleShot(0, self._clip_rounded)
 
     def _clip_rounded(self) -> None:
-        from PyQt6.QtGui import QPainterPath, QRegion
-        from PyQt6.QtCore import QRectF
-
         if self.width() < 8 or self.height() < 8:
             return
         path = QPainterPath()
@@ -4681,195 +4669,422 @@ class _GlassSheetDialog(QDialog):
         return head
 
 
-class _RoundClipEffect(QGraphicsEffect):
-    """Force WebEngine through an offscreen buffer, then clip to a rounded rect.
+def _qr_pixmap(data: str, *, size: int = 200, quiet: int = 2) -> QPixmap:
+    """Build a crisp QR pixmap (no Pillow). Falls back to a placeholder tile."""
+    try:
+        import qrcode
 
-    Native QWebEngineView ignores QSS/masks; a graphics effect is what actually
-    rounds it on macOS without killing scroll.
-    """
+        qr = qrcode.QRCode(border=quiet, box_size=1, error_correction=qrcode.constants.ERROR_CORRECT_M)
+        qr.add_data(data)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+    except Exception:
+        pix = QPixmap(size, size)
+        pix.fill(QColor(255, 255, 255))
+        return pix
 
-    def __init__(self, radius: float = 18.0, parent=None):
+    n = len(matrix)
+    dpr = 2.0
+    img = QImage(int(size * dpr), int(size * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(QColor(255, 255, 255).rgb())
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    cell = (size * dpr) / float(n)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(12, 12, 14))
+    for y, row in enumerate(matrix):
+        for x, on in enumerate(row):
+            if not on:
+                continue
+            p.drawRect(QRectF(x * cell, y * cell, cell + 0.6, cell + 0.6))
+    p.end()
+    img.setDevicePixelRatio(dpr)
+    return QPixmap.fromImage(img)
+
+
+def _logo_usdt(size: int = 36) -> QPixmap:
+    """Tether-style green disc with a T mark."""
+    dpr = 2.0
+    img = QImage(int(size * dpr), int(size * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(dpr, dpr)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(38, 161, 123))
+    p.drawEllipse(QRectF(0.5, 0.5, size - 1, size - 1))
+    p.setPen(QPen(QColor(255, 255, 255), max(2.0, size * 0.08), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    cx, cy = size / 2.0, size / 2.0
+    p.drawLine(QPointF(cx, cy - size * 0.22), QPointF(cx, cy + size * 0.26))
+    p.drawLine(QPointF(cx - size * 0.18, cy - size * 0.12), QPointF(cx + size * 0.18, cy - size * 0.12))
+    p.setPen(QPen(QColor(255, 255, 255), max(1.6, size * 0.06)))
+    p.drawLine(QPointF(cx - size * 0.14, cy + size * 0.08), QPointF(cx + size * 0.14, cy + size * 0.08))
+    p.end()
+    img.setDevicePixelRatio(dpr)
+    return QPixmap.fromImage(img)
+
+
+def _logo_paypal(size: int = 36) -> QPixmap:
+    """PayPal-style dual-P mark on a rounded tile."""
+    dpr = 2.0
+    img = QImage(int(size * dpr), int(size * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(dpr, dpr)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0.5, 0.5, size - 1, size - 1), 9, 9)
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0.0, QColor(0, 112, 186))
+    grad.setColorAt(1.0, QColor(0, 50, 160))
+    p.fillPath(path, grad)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(0, 156, 222))
+    p.setFont(ui_font(int(size * 0.42), bold=True))
+    p.setPen(QColor(255, 255, 255))
+    p.drawText(QRectF(0, 0, size, size), int(Qt.AlignmentFlag.AlignCenter), "P")
+    p.setPen(QColor(0, 200, 255, 180))
+    p.drawText(QRectF(size * 0.08, size * 0.06, size, size), int(Qt.AlignmentFlag.AlignCenter), "P")
+    p.end()
+    img.setDevicePixelRatio(dpr)
+    return QPixmap.fromImage(img)
+
+
+def _logo_blubank(size: int = 36) -> QPixmap:
+    """Blue Bank–inspired card chip mark."""
+    dpr = 2.0
+    img = QImage(int(size * dpr), int(size * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(dpr, dpr)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0.5, 0.5, size - 1, size - 1), 9, 9)
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0.0, QColor(56, 120, 255))
+    grad.setColorAt(1.0, QColor(20, 48, 160))
+    p.fillPath(path, grad)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 210, 90))
+    chip = QRectF(size * 0.18, size * 0.28, size * 0.28, size * 0.22)
+    p.drawRoundedRect(chip, 2.5, 2.5)
+    p.setPen(QPen(QColor(255, 255, 255, 220), 1.6))
+    p.drawLine(QPointF(size * 0.18, size * 0.68), QPointF(size * 0.82, size * 0.68))
+    p.drawLine(QPointF(size * 0.18, size * 0.78), QPointF(size * 0.55, size * 0.78))
+    p.end()
+    img.setDevicePixelRatio(dpr)
+    return QPixmap.fromImage(img)
+
+
+class _DonateTabButton(QPushButton):
+    """Pill tab with a brand logo + label."""
+
+    def __init__(self, text: str, logo: QPixmap, parent: QWidget | None = None):
         super().__init__(parent)
-        self._radius = float(radius)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(54)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setIcon(QIcon(logo))
+        self.setIconSize(QSize(22, 22))
+        self.setText(text)
+        self.setFont(ui_font(12, bold=True))
+        self._refresh()
+        self.toggled.connect(lambda _=False: self._refresh())
 
-    def set_radius(self, radius: float) -> None:
-        self._radius = float(radius)
-        self.update()
-
-    def draw(self, painter: QPainter) -> None:
-        pix, offset = self.sourcePixmap(
-            Qt.CoordinateSystem.DeviceCoordinates,
-            QPoint(),
-            QGraphicsEffect.PixmapPadMode.DeviceCoordinatePad,
-        )
-        if pix.isNull():
-            return
-        dpr = max(1.0, float(pix.devicePixelRatio()))
-        w = pix.width() / dpr
-        h = pix.height() / dpr
-        path = QPainterPath()
-        path.addRoundedRect(0.0, 0.0, w, h, self._radius, self._radius)
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.translate(offset)
-        painter.setClipPath(path)
-        painter.drawPixmap(QPointF(0, 0), pix)
-        painter.restore()
-
-
-class _RoundedWebHost(QFrame):
-    """Layout host for QWebEngineView with a real rounded clip effect."""
-
-    def __init__(self, parent: QWidget | None = None, *, radius: int = 18):
-        super().__init__(parent)
-        self.setObjectName("roundedWebHost")
-        self._radius = float(radius)
-        self._web: QWidget | None = None
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(
-            "QFrame#roundedWebHost{background:#0a0a0a;border:none;}"
-        )
-        self._clip = _RoundClipEffect(self._radius, self)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-
-    def set_web(self, web: QWidget) -> None:
-        self._web = web
-        web.setParent(self)
-        web.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-        # Effect must live on the WebEngine view itself (native surface).
-        web.setGraphicsEffect(self._clip)
-        self.layout().addWidget(web)
-
-    def set_radius(self, radius: float) -> None:
-        self._radius = float(radius)
-        self._clip.set_radius(self._radius)
+    def _refresh(self) -> None:
+        if self.isChecked():
+            self.setStyleSheet(
+                "QPushButton{"
+                "background:rgba(255,255,255,0.12);"
+                f"color:{TEXT_PRIMARY};"
+                "border:1px solid rgba(255,255,255,0.16);"
+                f"border-radius:{RADIUS_ROW}px;"
+                "padding:6px 8px;}"
+            )
+        else:
+            self.setStyleSheet(
+                "QPushButton{"
+                "background:rgba(255,255,255,0.04);"
+                f"color:{TEXT_MUTED};"
+                "border:1px solid rgba(255,255,255,0.06);"
+                f"border-radius:{RADIUS_ROW}px;"
+                "padding:6px 8px;}"
+                "QPushButton:hover{"
+                "background:rgba(255,255,255,0.08);"
+                f"color:{TEXT_PRIMARY};}}"
+            )
 
 
-class DonateWebDialog(_GlassSheetDialog):
-    """Donate sheet with the donatr.ee page embedded (WebEngine)."""
+class DonateDialog(_GlassSheetDialog):
+    """Tabbed support sheet: USDT, PayPal, and bank card — with QR where useful."""
 
-    CARD_W = 520
+    CARD_W = 440
 
     def __init__(
         self,
         parent: QWidget | None = None,
         *,
-        url: str = DONATE_URL,
-        start_in_webview: bool = True,
+        url: str = DONATE_PAYPAL_URL,
+        start_in_webview: bool = False,
     ):
         super().__init__(parent, title="Support Shazify")
-        self._url = (url or DONATE_URL).strip() or DONATE_URL
-        _ = start_in_webview
+        _ = (url, start_in_webview)  # compat with older call sites
 
         self._lay.setContentsMargins(SPACE_LG, SPACE_MD, SPACE_LG, SPACE_MD)
         self._lay.setSpacing(SPACE_SM)
         self._lay.addLayout(self._make_header("Support Shazify"))
 
-        hint = QLabel("Tips keep Shazify independent · secure checkout below")
+        hint = QLabel("Tips keep Shazify independent — pick a method below")
         hint.setFont(ui_font(12))
         hint.setWordWrap(True)
-        hint.setStyleSheet(
-            f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
-        )
+        hint.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
         self._lay.addWidget(hint)
 
-        self._web_status = QLabel("Loading…")
-        self._web_status.setFont(ui_font(11))
-        self._web_status.setStyleSheet(
-            f"QLabel{{color:{TEXT_MUTED};background:transparent;}}"
+        tabs = QHBoxLayout()
+        tabs.setContentsMargins(0, SPACE_XS, 0, 0)
+        tabs.setSpacing(SPACE_SM)
+        self._tab_crypto = _DonateTabButton("Crypto", _logo_usdt(28), self)
+        self._tab_paypal = _DonateTabButton("PayPal", _logo_paypal(28), self)
+        self._tab_card = _DonateTabButton("کارت", _logo_blubank(28), self)
+        for btn in (self._tab_crypto, self._tab_paypal, self._tab_card):
+            tabs.addWidget(btn)
+        self._lay.addLayout(tabs)
+
+        self._stack = QStackedWidget(self)
+        self._stack.addWidget(self._build_crypto_page())
+        self._stack.addWidget(self._build_paypal_page())
+        self._stack.addWidget(self._build_card_page())
+        self._lay.addWidget(self._stack, 1)
+
+        self._tab_crypto.clicked.connect(lambda: self._select_tab(0))
+        self._tab_paypal.clicked.connect(lambda: self._select_tab(1))
+        self._tab_card.clicked.connect(lambda: self._select_tab(2))
+        self._select_tab(0)
+
+        self.setMinimumHeight(560)
+        self.resize(self.CARD_W, 600)
+
+    def _select_tab(self, index: int) -> None:
+        self._stack.setCurrentIndex(index)
+        self._tab_crypto.setChecked(index == 0)
+        self._tab_paypal.setChecked(index == 1)
+        self._tab_card.setChecked(index == 2)
+
+    def _flash_copied(self, button: QPushButton, label: str = "Copied") -> None:
+        old = button.text()
+        button.setText(label)
+        button.setEnabled(False)
+        QTimer.singleShot(
+            1200,
+            lambda: (button.setText(old), button.setEnabled(True)),
         )
-        self._lay.addWidget(self._web_status)
 
-        self._web = None
-        self._web_host = None
-        WebView = _try_webengine_view()
-        if WebView is not None:
-            self._web_host = _RoundedWebHost(self, radius=18)
-            self._web_host.setMinimumHeight(480)
-            self._web_host.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-            )
-            self._web = WebView(self._web_host)
-            self._web.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            self._web.setAttribute(
-                Qt.WidgetAttribute.WA_AcceptTouchEvents, True
-            )
-            with contextlib.suppress(Exception):
-                self._web.page().setBackgroundColor(QColor(10, 10, 12))
-            self._web_host.set_web(self._web)
-            self._lay.addWidget(self._web_host, 1)
-            self._web.loadStarted.connect(
-                lambda: self._web_status.setText("Loading donate page…")
-            )
-            self._web.loadProgress.connect(self._on_load_progress)
-            self._web.loadFinished.connect(self._on_load_finished)
-            QTimer.singleShot(0, self._load_page)
-            # Tall enough for the page; internal WebEngine scroll handles the rest.
-            self.setMinimumHeight(720)
-            self.resize(self.CARD_W, 760)
-        else:
-            fallback = QLabel(
-                "In-app browser isn’t available in this build.\n"
-                "Open the donate page in your browser instead."
-            )
-            fallback.setWordWrap(True)
-            fallback.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            fallback.setFont(ui_font(13))
-            fallback.setStyleSheet(
-                f"QLabel{{color:{TEXT_SECONDARY};background:rgba(255,255,255,0.04);"
-                f"border-radius:{RADIUS_ROW}px;padding:{SPACE_XL}px;}}"
-            )
-            fallback.setMinimumHeight(220)
-            self._lay.addWidget(fallback, 1)
-            self._web_status.setText("WebView unavailable")
-            open_btn = PaintedPillButton(
-                "Open donate page",
-                kind=PaintedPillButton.KIND_SILVER,
-                height=44,
-            )
-            open_btn.clicked.connect(self._open_external)
-            self._lay.addWidget(open_btn)
+    def _copy_text(self, text: str, button: QPushButton | None = None) -> None:
+        QGuiApplication.clipboard().setText(text)
+        if button is not None:
+            self._flash_copied(button)
 
-        open_ext = QPushButton("Open in browser instead")
-        open_ext.setCursor(Qt.CursorShape.PointingHandCursor)
-        open_ext.setFlat(True)
-        open_ext.setFont(ui_font(12))
-        open_ext.setStyleSheet(
-            f"QPushButton{{color:{TEXT_MUTED};background:transparent;border:none;}}"
-            f"QPushButton:hover{{color:{TEXT_PRIMARY};}}"
+    def _mono_box(self, text: str) -> QLabel:
+        box = QLabel(text)
+        box.setWordWrap(True)
+        box.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
         )
-        open_ext.clicked.connect(self._open_external)
-        self._lay.addWidget(open_ext, 0, Qt.AlignmentFlag.AlignHCenter)
+        box.setFont(ui_font(12))
+        box.setStyleSheet(
+            f"QLabel{{color:{TEXT_PRIMARY};background:rgba(255,255,255,0.05);"
+            f"border:1px solid rgba(255,255,255,0.08);border-radius:{RADIUS_ROW}px;"
+            f"padding:{SPACE_MD}px;}}"
+        )
+        return box
 
-    def _load_page(self) -> None:
-        if self._web is None:
-            return
-        self._web_status.setText(self._url)
-        self._web.setUrl(QUrl(self._url))
-        self._web.setFocus(Qt.FocusReason.OtherFocusReason)
+    def _primary_btn(self, text: str) -> PaintedPillButton:
+        btn = PaintedPillButton(text, kind=PaintedPillButton.KIND_SILVER, height=42)
+        btn.setFont(ui_font(13, bold=True))
+        return btn
 
-    def _on_load_progress(self, percent: int) -> None:
-        if percent < 100:
-            self._web_status.setText(f"Loading… {percent}%")
+    def _qr_frame(self, data: str) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("donateQr")
+        frame.setStyleSheet(
+            "QFrame#donateQr{"
+            "background:#ffffff;"
+            f"border-radius:{RADIUS_ROW}px;"
+            "padding:10px;}"
+        )
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(0)
+        qr = QLabel()
+        qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qr.setPixmap(_qr_pixmap(data, size=188))
+        lay.addWidget(qr)
+        return frame
 
-    def _on_load_finished(self, ok: bool) -> None:
-        if ok:
-            self._web_status.setText("Scroll for more · stays in this window")
-            if self._web is not None:
-                self._web.setFocus(Qt.FocusReason.OtherFocusReason)
-        else:
-            self._web_status.setText("Couldn’t load — open in browser instead.")
+    def _build_crypto_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, SPACE_SM, 0, 0)
+        lay.setSpacing(SPACE_SM)
 
-    def _open_external(self) -> None:
-        QDesktopServices.openUrl(QUrl(self._url))
+        head = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(_logo_usdt(40))
+        head.addWidget(logo)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        t = QLabel("Tether (USDT)")
+        t.setFont(ui_font(15, bold=True))
+        t.setStyleSheet(f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}")
+        s = QLabel(DONATE_USDT_NETWORK)
+        s.setFont(ui_font(12))
+        s.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        titles.addWidget(t)
+        titles.addWidget(s)
+        head.addLayout(titles, 1)
+        lay.addLayout(head)
 
-    # Compat for older call sites that flipped a stack page.
-    def _open_webview(self) -> None:
-        self._load_page()
+        lay.addWidget(self._qr_frame(f"ethereum:{DONATE_USDT_ADDRESS}"), 0, Qt.AlignmentFlag.AlignHCenter)
+        tip = QLabel("Scan with your wallet · ERC-20 only")
+        tip.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        tip.setFont(ui_font(11))
+        tip.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        lay.addWidget(tip)
+
+        lay.addWidget(self._mono_box(DONATE_USDT_ADDRESS))
+        copy_btn = self._primary_btn("Copy wallet address")
+        copy_btn.clicked.connect(
+            lambda: self._copy_text(DONATE_USDT_ADDRESS, copy_btn)
+        )
+        lay.addWidget(copy_btn)
+        lay.addStretch(1)
+        return page
+
+    def _build_paypal_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, SPACE_SM, 0, 0)
+        lay.setSpacing(SPACE_SM)
+
+        head = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(_logo_paypal(40))
+        head.addWidget(logo)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        t = QLabel("PayPal")
+        t.setFont(ui_font(15, bold=True))
+        t.setStyleSheet(f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}")
+        s = QLabel("paypal.me/RezaMohmedi")
+        s.setFont(ui_font(12))
+        s.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        titles.addWidget(t)
+        titles.addWidget(s)
+        head.addLayout(titles, 1)
+        lay.addLayout(head)
+
+        lay.addWidget(self._qr_frame(DONATE_PAYPAL_URL), 0, Qt.AlignmentFlag.AlignHCenter)
+        tip = QLabel("Scan to open PayPal · or use the button below")
+        tip.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        tip.setFont(ui_font(11))
+        tip.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        lay.addWidget(tip)
+
+        lay.addWidget(self._mono_box(DONATE_PAYPAL_URL))
+        row = QHBoxLayout()
+        row.setSpacing(SPACE_SM)
+        open_btn = self._primary_btn("Open PayPal")
+        open_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(DONATE_PAYPAL_URL))
+        )
+        copy_btn = PaintedPillButton("Copy link", height=42)
+        copy_btn.setFont(ui_font(13, bold=True))
+        copy_btn.clicked.connect(
+            lambda: self._copy_text(DONATE_PAYPAL_URL, copy_btn)
+        )
+        row.addWidget(open_btn, 1)
+        row.addWidget(copy_btn, 1)
+        lay.addLayout(row)
+        lay.addStretch(1)
+        return page
+
+    def _build_card_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, SPACE_SM, 0, 0)
+        lay.setSpacing(SPACE_SM)
+
+        head = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(_logo_blubank(40))
+        head.addWidget(logo)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        t = QLabel(DONATE_CARD_BANK)
+        t.setFont(ui_font(15, bold=True))
+        t.setStyleSheet(f"QLabel{{color:{TEXT_PRIMARY};background:transparent;}}")
+        s = QLabel("Card-to-card · Iran")
+        s.setFont(ui_font(12))
+        s.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        titles.addWidget(t)
+        titles.addWidget(s)
+        head.addLayout(titles, 1)
+        lay.addLayout(head)
+
+        # Visual bank card
+        card = QFrame()
+        card.setObjectName("blueCard")
+        card.setMinimumHeight(150)
+        card.setStyleSheet(
+            "QFrame#blueCard{"
+            "background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            "stop:0 #3a78ff, stop:0.55 #1e3fb8, stop:1 #0b1a66);"
+            f"border-radius:{RADIUS_GLASS - 4}px;"
+            "border:1px solid rgba(255,255,255,0.18);}"
+        )
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(SPACE_LG, SPACE_LG, SPACE_LG, SPACE_LG)
+        card_lay.setSpacing(SPACE_SM)
+        bank = QLabel(DONATE_CARD_BANK)
+        bank.setFont(ui_font(12, bold=True))
+        bank.setStyleSheet("QLabel{color:rgba(255,255,255,0.85);background:transparent;}")
+        card_lay.addWidget(bank)
+        card_lay.addStretch(1)
+        spaced = " ".join(
+            DONATE_CARD_NUMBER[i : i + 4]
+            for i in range(0, len(DONATE_CARD_NUMBER), 4)
+        )
+        num = QLabel(spaced)
+        num.setFont(ui_font(20, bold=True))
+        num.setStyleSheet(
+            "QLabel{color:#ffffff;background:transparent;letter-spacing:1.5px;}"
+        )
+        card_lay.addWidget(num)
+        name = QLabel(DONATE_CARD_NAME)
+        name.setFont(ui_font(12))
+        name.setStyleSheet("QLabel{color:rgba(255,255,255,0.9);background:transparent;}")
+        card_lay.addWidget(name)
+        lay.addWidget(card)
+
+        tip = QLabel("Copy the number, then transfer from your banking app")
+        tip.setWordWrap(True)
+        tip.setFont(ui_font(11))
+        tip.setStyleSheet(f"QLabel{{color:{TEXT_MUTED};background:transparent;}}")
+        lay.addWidget(tip)
+
+        copy_btn = self._primary_btn("Copy card number")
+        copy_btn.clicked.connect(
+            lambda: self._copy_text(DONATE_CARD_NUMBER, copy_btn)
+        )
+        lay.addWidget(copy_btn)
+        lay.addStretch(1)
+        return page
+
+
+# Back-compat alias for older imports / call sites.
+DonateWebDialog = DonateDialog
 
 
 class AboutChooserDialog(_GlassSheetDialog):

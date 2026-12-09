@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.12.1"
+__version__ = "2.12.2"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
@@ -6532,14 +6532,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         webbrowser.open(REPO_URL)
 
     def _open_donate_dialog(self, *, start_in_webview: bool = False) -> None:
-        from shazify_ui import DonateWebDialog, DONATE_URL
+        from shazify_ui import DonateDialog
 
-        dlg = DonateWebDialog(
-            self,
-            url=DONATE_URL,
-            start_in_webview=bool(start_in_webview),
-        )
-        dlg.exec()
+        _ = start_in_webview  # kept for call-site compat; donate is native now
+        DonateDialog(self).exec()
 
     def _on_side_nav_resize(self, width: int) -> None:
         split = getattr(self, "shellSplit", None)
@@ -10213,12 +10209,6 @@ if __name__ == "__main__":
         )
     except Exception as exc:  # log so a scaling failure (rendering bugs) is diagnosable
         log.debug("high-dpi setup skipped: %s", exc)
-    # Qt WebEngine (donate WebView) requires ShareOpenGLContexts — or an early
-    # import — *before* QApplication, otherwise the module refuses to load.
-    with contextlib.suppress(Exception):
-        QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
-    with contextlib.suppress(Exception):
-        import PyQt6.QtWebEngineWidgets  # noqa: F401
     app = QApplication(sys.argv)
     # wake python every 200ms during exec() so a pending signal's handler runs
     # promptly (qt's c++ loop otherwise defers python signals until a qt slot)

@@ -6,9 +6,8 @@ Build:
   macOS / Windows / Linux: pyinstaller Shazify.spec
 
 Notes:
-  - PyQt6-WebEngine is intentionally excluded (opens donate in the system
-    browser). Shipping Chromium would add ~100MB+ for little gain in a
-    signed release.
+  - PyQt6-WebEngine is intentionally excluded. Donate uses a native modal
+    with QR codes (qrcode matrix + Qt paint) instead of Chromium.
   - Heavy unused Qt modules and test tooling are excluded to keep the PE /
     .app smaller and faster to cold-start.
 """
@@ -21,8 +20,8 @@ block_cipher = None
 is_mac = sys.platform == "darwin"
 is_windows = sys.platform == "win32"
 
-APP_VERSION = "2.12.1"
-APP_VERSION_TUPLE = (2, 12, 1, 0)
+APP_VERSION = "2.12.2"
+APP_VERSION_TUPLE = (2, 12, 2, 0)
 
 win_version_info = None
 if is_windows:
@@ -170,6 +169,7 @@ _hiddenimports = [
     "mutagen.mp4",
     "yt_dlp",
     "requests",
+    "qrcode",
 ]
 if is_mac:
     _hiddenimports.extend(

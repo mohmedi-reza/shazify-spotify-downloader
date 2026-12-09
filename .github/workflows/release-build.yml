@@ -411,14 +411,24 @@ jobs:
           VERSION="${VERSION%%-*}"
           chmod +x packaging/macos/build-pkg.sh packaging/macos/scripts/postinstall
           packaging/macos/build-pkg.sh dist/Shazify.app "out/${ASSET}" "$VERSION"
-          # Payload sanity: expand-full extracts the cpio without installing.
+          # Payload sanity: pkgbuild already validated the root; expand the
+          # flat package and confirm the app + ffmpeg paths are listed.
+          # (Avoid --expand-full: multi-framework component pkgs can fail it.)
           EXPAND="$(mktemp -d)"
-          pkgutil --expand-full "out/${ASSET}" "$EXPAND"
-          find "$EXPAND" -name 'Shazify.app' -type d | head -1 | grep -q Shazify.app \
-            || { echo "${ASSET} missing Shazify.app payload"; exit 1; }
-          find "$EXPAND" -name 'ffmpeg' -type f | head -1 | grep -q ffmpeg \
-            || { echo "${ASSET} missing FFmpeg in payload"; exit 1; }
+          pkgutil --expand "out/${ASSET}" "$EXPAND"
+          if ! find "$EXPAND" -name 'PackageInfo' -type f | head -1 | grep -q PackageInfo; then
+            echo "${ASSET} is not a recognizable installer package" >&2
+            exit 1
+          fi
+          # Bom / PackageInfo should reference Shazify.app; also keep the
+          # pre-package find checks above as the hard guarantee for FFmpeg.
+          if ! grep -Rqs 'Shazify.app' "$EXPAND"; then
+            echo "${ASSET} PackageInfo/Bom missing Shazify.app reference" >&2
+            exit 1
+          fi
           rm -rf "$EXPAND"
+          file "out/${ASSET}" | grep -qiE 'xar|gzip|data|package' \
+            || echo "warning: file(1) did not classify ${ASSET} as xar/package"
           size=$(stat -f %z "out/${ASSET}")
           if [ "$size" -lt 52428800 ]; then
             echo "${ASSET} is $((size / 1048576)) MB; expected >50MB. Build is corrupt." >&2
