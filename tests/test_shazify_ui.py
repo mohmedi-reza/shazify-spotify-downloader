@@ -24,8 +24,14 @@ def solid(colour: str, width: int = 64, height: int = 64) -> QImage:
     return image
 
 
-def is_green(colour: QColor) -> bool:
-    return colour.green() > 170 and colour.red() < 110 and colour.blue() < 160
+def is_progress_fill(colour: QColor) -> bool:
+    """Monochrome progress fill (near-white), not the old Spotify green."""
+    return (
+        colour.alpha() > 0
+        and colour.red() > 180
+        and colour.green() > 180
+        and colour.blue() > 180
+    )
 
 
 def build_stage():
@@ -128,7 +134,7 @@ class TestProgressLine:
     def test_nothing_is_filled_at_zero(self, qapp):
         line = ui.ProgressLine()
         line.resize(200, 4)
-        assert not any(is_green(c) for c in self._row(line))
+        assert not any(is_progress_fill(c) for c in self._row(line))
 
     def test_half_way_fills_the_left_half(self, qapp):
         line = ui.ProgressLine()
@@ -136,22 +142,22 @@ class TestProgressLine:
         line.setValue(50)
         row = self._row(line)
         ratio = len(row) / 200
-        assert is_green(row[int(20 * ratio)])
-        assert is_green(row[int(90 * ratio)])
-        assert not is_green(row[int(110 * ratio)])
-        assert not is_green(row[int(190 * ratio)])
+        assert is_progress_fill(row[int(20 * ratio)])
+        assert is_progress_fill(row[int(90 * ratio)])
+        assert not is_progress_fill(row[int(110 * ratio)])
+        assert not is_progress_fill(row[int(190 * ratio)])
 
     def test_the_first_percent_is_visible(self, qapp):
         line = ui.ProgressLine()
         line.resize(200, 4)
         line.setValue(1)
-        assert any(is_green(c) for c in self._row(line))
+        assert any(is_progress_fill(c) for c in self._row(line))
 
     def test_an_empty_range_does_not_divide_by_zero(self, qapp):
         line = ui.ProgressLine()
         line.resize(200, 4)
         line.setRange(0, 0)
-        assert not any(is_green(c) for c in self._row(line))
+        assert not any(is_progress_fill(c) for c in self._row(line))
 
 
 class TestCheckBox:
@@ -215,8 +221,8 @@ class TestGearButton:
         gear = ui.GearButton()
         assert gear.text() == ""
         assert gear.accessibleName() == "Settings"
-        assert gear.width() == 30
-        assert gear.height() == 30
+        assert gear.width() == ui.LUCIDE_HIT
+        assert gear.height() == ui.LUCIDE_HIT
         # Stroke icon paints some near-white pixels (not empty chrome only).
         image = gear.grab().toImage()
         whites = sum(
@@ -228,7 +234,9 @@ class TestGearButton:
         assert whites > 10
 
     def test_close_matches_settings_chrome(self, qapp):
-        close = ui.LucideIconButton("x", size=30, icon=16)
+        close = ui.LucideIconButton(
+            "x", size=ui.LUCIDE_HIT, icon=ui.LUCIDE_GLYPH
+        )
         assert close.accessibleName() == "Close"
         assert close.size() == ui.GearButton().size()
 

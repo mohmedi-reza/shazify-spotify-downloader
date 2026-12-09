@@ -1,0 +1,76 @@
+# One-shot Windows x64 build (no full release). Manual dispatch → artifact download.
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Download FFmpeg (win64)
+        shell: bash
+        env:
+          FFMPEG_BTBN_TAG: "autobuild-2026-06-30-13-34"
+          FFMPEG_BTBN_BUILD: "N-125365-g9a01c1cb6a"
+          FFMPEG_WIN_SHA256: "52c0383c460f0ec1039088f1591921fb82e3b870b32aab8faf2ff1e5ae14bf9d"
+        run: |
+          set -euo pipefail
+          URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_BTBN_TAG}/ffmpeg-${FFMPEG_BTBN_BUILD}-win64-gpl.zip"
+          curl -fL --retry 5 --retry-delay 10 -o ffmpeg.zip "$URL"
+          echo "${FFMPEG_WIN_SHA256}  ffmpeg.zip" | sha256sum -c -
+          unzip -q ffmpeg.zip
+          mkdir -p ffmpeg
+          cp "ffmpeg-${FFMPEG_BTBN_BUILD}-win64-gpl/bin/ffmpeg.exe" ffmpeg/
+          cp "ffmpeg-${FFMPEG_BTBN_BUILD}-win64-gpl/bin/ffprobe.exe" ffmpeg/
+
+      - name: Install build deps
+        shell: bash
+        run: pip install --require-hashes -r requirements-build.txt
+
+      - name: PyInstaller
+        shell: bash
+        env:
+          PYTHONHASHSEED: "0"
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          pyinstaller Shazify.spec
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          mv dist/Shazify.exe out/Shazify-Windows-x64.exe
+          mv dist/shazify-cli.exe out/Shazify-Windows-CLI-x64.exe
+          for a in Shazify-Windows-x64.exe Shazify-Windows-CLI-x64.exe; do
+            size=$(stat -c %s "out/${a}")
+            echo "${a}: $((size / 1048576)) MB"
+            if [ "$size" -lt 52428800 ]; then
+              echo "too small"; exit 1
+            fi
+          done
+          out/Shazify-Windows-CLI-x64.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shazify-Windows-x64
+          path: |
+            out/Shazify-Windows-x64.exe
+            out/Shazify-Windows-CLI-x64.exe
+          if-no-files-found: error
+          retention-days: 14

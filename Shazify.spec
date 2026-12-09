@@ -88,6 +88,7 @@ a = Analysis(
     ] + ffmpeg_datas,
     hiddenimports=[
         'shazify_cli',
+        'shazify_windows',
         'PyQt6',
         'PyQt6.QtCore',
         'PyQt6.QtGui',
@@ -102,6 +103,9 @@ a = Analysis(
         'AppKit',
         'Foundation',
         'CoreFoundation',
+        'PyQt6.QtMultimedia',
+        'PyQt6.QtNetwork',
+        'PyQt6.QtSvg',
     ],
     hookspath=[],
     hooksconfig={},

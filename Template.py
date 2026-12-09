@@ -1,16 +1,45 @@
 # -*- coding: utf-8 -*-
 
-"""Shazify — tight menu-bar listening desk."""
+"""Shazify desktop shell — port of web glass layout (sidebar · content · preview · player)."""
 
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PyQt6 import QtCore, QtWidgets
 
 from shazify_ui import (
+    BG_CONTENT,
+    BG_PAGE,
     CheckBox,
     DownloadButton,
+    FadeScrollList,
+    GAP_SHELL,
+    GLASS_PANEL_QSS,
+    HomeView,
+    INSET_CONTENT,
+    INSET_SHELL,
+    LIST_GAP,
+    LUCIDE_GLYPH,
+    LUCIDE_HIT,
+    LUCIDE_HIT_SM,
     LucideIconButton,
+    PaintedPillButton,
+    PlayerBar,
     ProgressLine,
+    RADIUS_CHIP,
+    RADIUS_GLASS,
+    RADIUS_ROW,
+    SEARCH_BAR_QSS,
+    SPACE_2XL,
+    SPACE_3XL,
+    SPACE_LG,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XL,
+    SPACE_XS,
+    SegmentedTabs,
+    SideNav,
     StatusBanner,
-    shazify_mark_pixmap,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
     ui_font,
 )
 
@@ -18,381 +47,451 @@ from shazify_ui import (
 class Ui_MainWindow(object):
     def setupUi(self, MainWindow):
         MainWindow.setObjectName("MainWindow")
-        MainWindow.resize(400, 680)
+        MainWindow.resize(1220, 760)
+        MainWindow.setMinimumSize(980, 600)
         MainWindow.setStyleSheet(
-            """
-            QFrame#frame {
-                background: qlineargradient(
-                    spread:pad, x1:0, y1:0, x2:0.35, y2:1,
-                    stop:0 #1C1C1C, stop:0.42 #0C0C0C, stop:1 #000000
-                );
-                border: 1px solid rgba(255,255,255,0.08);
-                border-radius: 22px;
-            }
-            QFrame#previewPanel {
-                background: qlineargradient(
-                    spread:pad, x1:0, y1:0, x2:0.35, y2:1,
-                    stop:0 #1C1C1C, stop:0.42 #0C0C0C, stop:1 #000000
-                );
-                border: 1px solid rgba(255,255,255,0.08);
-                border-radius: 22px;
-            }
-            QLabel#title { color: #FFFFFF; }
-            QLabel#queueCount, QLabel#version {
-                color: rgba(255,255,255,0.38);
-            }
-            QPushButton#queueTab, QPushButton#historyTab {
-                background: transparent;
+            f"""
+            QWidget#centralwidget {{ background: {BG_PAGE}; }}
+            QFrame#frame {{
+                background: {BG_PAGE};
                 border: none;
-                color: rgba(255,255,255,0.34);
-                padding: 2px 2px 6px 2px;
-                font-weight: 650;
-            }
-            QPushButton#queueTab:hover, QPushButton#historyTab:hover {
-                color: rgba(255,255,255,0.7);
-            }
-            QPushButton#queueTab[active="true"], QPushButton#historyTab[active="true"] {
-                color: #FFFFFF;
-            }
-            QLabel#emptyTitle { color: rgba(255,255,255,0.82); }
-            QLabel#emptyHint { color: rgba(255,255,255,0.36); }
-            QListWidget#HistoryList {
-                background: transparent;
+            }}
+            QFrame#previewHost {{
+                {GLASS_PANEL_QSS}
+            }}
+            QFrame#contentPane {{
                 border: none;
-                outline: none;
-                color: #FFFFFF;
-                padding: 0;
-            }
-            /* padding must stay 0 — item widgets (QueueRow) own their inset;
-               stylesheet padding here clips title descenders and knocks alignment. */
-            QListWidget#HistoryList::item {
-                background: rgba(255,255,255,0.035);
-                border: 1px solid rgba(255,255,255,0.05);
-                border-radius: 14px;
-                margin: 0 0 8px 0;
-                padding: 0;
-            }
-            QListWidget#HistoryList::item:selected {
-                background: rgba(255,255,255,0.07);
-                border: 1px solid rgba(255,255,255,0.12);
-            }
-            QListWidget#HistoryList::item:hover {
-                background: rgba(255,255,255,0.055);
-            }
-            QFrame#composer {
-                background: rgba(255,255,255,0.05);
-                border: 1px solid rgba(255,255,255,0.07);
-                border-radius: 14px;
-            }
-            QLineEdit#PlaylistLink {
-                background: transparent;
-                border: none;
-                color: #FFFFFF;
-                padding: 2px 4px;
+                background: {BG_CONTENT};
+                border-radius: {RADIUS_GLASS}px;
+            }}
+            QLabel#title {{ color: {TEXT_PRIMARY}; }}
+            QLabel#queueCount, QLabel#version {{ color: {TEXT_MUTED}; }}
+            QLabel#emptyTitle {{ color: {TEXT_PRIMARY}; }}
+            QLabel#emptyHint {{ color: {TEXT_SECONDARY}; }}
+            QLabel#sectionTitle {{ color: {TEXT_PRIMARY}; }}
+            QLabel#sectionSub {{ color: {TEXT_SECONDARY}; }}
+            QLabel#playlistDetailTitle {{ color: {TEXT_PRIMARY}; }}
+            QListWidget#HistoryList, QListWidget#QueueList,
+            QListWidget#PlaylistList, QListWidget#PlaylistTracksList,
+            QListWidget#HomeRecentList {{
+                background: transparent; border: none; outline: none;
+                color: {TEXT_PRIMARY}; padding: 2px;
+            }}
+            QListWidget#HistoryList::item, QListWidget#QueueList::item,
+            QListWidget#PlaylistList::item, QListWidget#PlaylistTracksList::item,
+            QListWidget#HomeRecentList::item {{
+                background: transparent; border: none; margin: 0; padding: 0;
+            }}
+            QListWidget#HistoryList::item:selected,
+            QListWidget#QueueList::item:selected,
+            QListWidget#PlaylistList::item:selected,
+            QListWidget#PlaylistTracksList::item:selected,
+            QListWidget#HomeRecentList::item:selected,
+            QListWidget#HistoryList::item:hover,
+            QListWidget#QueueList::item:hover,
+            QListWidget#PlaylistList::item:hover,
+            QListWidget#PlaylistTracksList::item:hover,
+            QListWidget#HomeRecentList::item:hover {{
+                background: transparent; border: none;
+            }}
+            QLineEdit#PlaylistLink {{
+                background: transparent; border: none; color: {TEXT_PRIMARY};
+                padding: 2px 4px; border-radius: {RADIUS_CHIP}px;
                 selection-background-color: rgba(255,255,255,0.22);
-            }
-            QPushButton#AddBtn {
-                background: #FFFFFF;
-                color: #0A0A0A;
-                border: none;
-                border-radius: 11px;
-                font-weight: 650;
-            }
-            QPushButton#AddBtn:hover { background: #F2F2F2; }
-            QPushButton#AddBtn:pressed { background: #E4E4E4; }
-            QPushButton#ClearQueueBtn {
+            }}
+            QLabel#searchHint {{
+                color: {TEXT_PRIMARY}; background: rgba(255,255,255,0.10);
+                border-radius: 14px; padding: 6px 11px;
+            }}
+            QFrame#composer {{ background: transparent; border: none; }}
+            QFrame#previewDivider {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{
+                background: transparent; width: 5px; margin: 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: transparent; border-radius: 2px; min-height: 24px;
+            }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
                 background: transparent;
-                color: rgba(255,255,255,0.4);
-                border: none;
-                border-radius: 8px;
-                padding: 4px 8px;
-            }
-            QPushButton#ClearQueueBtn:hover {
-                color: rgba(255,255,255,0.9);
-                background: rgba(255,255,255,0.06);
-            }
-            QListWidget#QueueList {
-                background: transparent;
-                border: none;
-                outline: none;
-                color: #FFFFFF;
-                padding: 0;
-            }
-            QListWidget#QueueList::item {
-                background: rgba(255,255,255,0.035);
-                border: 1px solid rgba(255,255,255,0.05);
-                border-radius: 14px;
-                margin: 0 0 8px 0;
-                padding: 0;
-            }
-            QListWidget#QueueList::item:selected {
-                background: rgba(255,255,255,0.07);
-                border: 1px solid rgba(255,255,255,0.12);
-            }
-            QListWidget#QueueList::item:hover {
-                background: rgba(255,255,255,0.055);
-            }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 8px;
-                margin: 4px 0;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255,255,255,0.14);
-                border-radius: 4px;
-                min-height: 24px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-            /* DownloadBtn paints itself (idle CTA + busy progress shape). */
+            }}
             """
         )
 
         self.centralwidget = QtWidgets.QWidget(MainWindow)
         self.centralwidget.setObjectName("centralwidget")
-        self.centralwidget.setStyleSheet("QWidget#centralwidget{background:transparent;}")
+        outer = QtWidgets.QVBoxLayout(self.centralwidget)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.frame = QtWidgets.QFrame(self.centralwidget)
-        self.frame.setGeometry(QtCore.QRect(14, 12, 372, 656))
+        self.frame = QtWidgets.QFrame()
         self.frame.setObjectName("frame")
-        # Drop-shadow effects blur a second copy of the card that ignores the
-        # rounded clip, so it reads as a glass slab hanging outside the UI.
-        self.frame.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
+        self.frame.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        outer.addWidget(self.frame, 1)
+
+        # Web `.desktop` grid approximation with nested layouts
+        shell = QtWidgets.QGridLayout(self.frame)
+        # Web `--edge` / `--gap` — keep a slim gutter, not a thick black frame.
+        shell.setContentsMargins(INSET_SHELL, INSET_SHELL, INSET_SHELL, INSET_SHELL)
+        shell.setHorizontalSpacing(GAP_SHELL)
+        shell.setVerticalSpacing(INSET_SHELL)
+        shell.setColumnStretch(1, 1)
+        shell.setRowStretch(1, 1)
+
+        # —— Sidebar ——
+        self.sideNav = SideNav()
+        self.sideNav.setObjectName("sideNav")
+        shell.addWidget(self.sideNav, 0, 0, 2, 1)
+
+        # —— Top search ——
+        self.searchBar = QtWidgets.QFrame()
+        self.searchBar.setObjectName("searchBar")
+        self.searchBar.setFixedHeight(56)
+        self.searchBar.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.searchBar.setStyleSheet(SEARCH_BAR_QSS)
+        search_row = QtWidgets.QHBoxLayout(self.searchBar)
+        search_row.setContentsMargins(SPACE_LG, SPACE_XS, SPACE_MD, SPACE_XS)
+        search_row.setSpacing(SPACE_MD)
+        self._searchIcon = LucideIconButton(
+            "search", size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH
         )
-        self.frame.setGraphicsEffect(None)
-
-        root = QtWidgets.QVBoxLayout(self.frame)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(0)
-
-        # Header — brand mark + name + controls
-        header = QtWidgets.QHBoxLayout()
-        header.setSpacing(8)
-        header.setContentsMargins(0, 0, 0, 0)
-
-        brand = QtWidgets.QHBoxLayout()
-        brand.setSpacing(8)
-        brand.setContentsMargins(0, 0, 0, 0)
-
-        self.brandLogo = QtWidgets.QLabel()
-        self.brandLogo.setObjectName("brandLogo")
-        self.brandLogo.setFixedSize(28, 28)
-        self.brandLogo.setScaledContents(False)
-        self.brandLogo.setAttribute(
-            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
+        self._searchIcon.setEnabled(False)
+        self._searchIcon.setStyleSheet(
+            "QPushButton{background:transparent;border:none;}"
         )
-        # Hi-DPI vector Shazam-S (white on transparent) beside Shazify.
-        self.brandLogo.setPixmap(shazify_mark_pixmap(28, ink=None, tile=False, dpr=3.0))
-        brand.addWidget(
-            self.brandLogo, 0, QtCore.Qt.AlignmentFlag.AlignVCenter
-        )
-
-        self.title = QtWidgets.QLabel("Shazify")
-        self.title.setObjectName("title")
-        self.title.setFont(ui_font(22, bold=True))
-        brand.addWidget(self.title, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-        brand.addStretch(1)
-        header.addLayout(brand, 1)
-
-        # Keep author for compatibility; hidden (no tagline clutter)
-        self.author = QtWidgets.QLabel("")
-        self.author.setObjectName("author")
-        self.author.hide()
-
-        self.LinkToggleBtn = LucideIconButton("link", size=30, icon=16)
-        self.LinkToggleBtn.setObjectName("LinkToggleBtn")
-        self.LinkToggleBtn.setCheckable(True)
-        self.LinkToggleBtn.setToolTip("Paste link")
-        self.LinkToggleBtn.setAccessibleName("Paste link")
-        header.addWidget(self.LinkToggleBtn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-
-        self.SettingsBtn = LucideIconButton("settings", size=30, icon=16)
-        self.SettingsBtn.setObjectName("SettingsBtn")
-        header.addWidget(self.SettingsBtn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-
-        self.Closed = LucideIconButton("x", size=30, icon=16)
-        self.Closed.setObjectName("Closed")
-        header.addWidget(self.Closed, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-        root.addLayout(header)
-        root.addSpacing(10)
-
-        # Compatibility stub (hero removed — preview owns now-playing)
-        self.nowPlayingHero = None
-
-        # Composer — collapsed under header; toggle via link icon
-        self.composer = QtWidgets.QFrame()
-        self.composer.setObjectName("composer")
-        self.composer.setFixedHeight(52)
-        composer_row = QtWidgets.QHBoxLayout(self.composer)
-        composer_row.setContentsMargins(14, 6, 6, 6)
-        composer_row.setSpacing(8)
-
-        self.linkRow = self.composer
+        search_row.addWidget(self._searchIcon)
         self.PlaylistLink = QtWidgets.QLineEdit()
         self.PlaylistLink.setObjectName("PlaylistLink")
-        self.PlaylistLink.setFont(ui_font(13))
+        self.PlaylistLink.setFont(ui_font(14))
         self.PlaylistLink.setClearButtonEnabled(True)
-        self.PlaylistLink.setPlaceholderText("Paste link, or Add what’s playing")
-        composer_row.addWidget(self.PlaylistLink, 1)
-
-        self.AddBtn = QtWidgets.QPushButton("Add")
+        self.PlaylistLink.setFrame(False)
+        self.PlaylistLink.setPlaceholderText(
+            "Paste Spotify link (track, album or playlist)…"
+        )
+        search_row.addWidget(self.PlaylistLink, 1)
+        self.searchHint = QtWidgets.QLabel("⌘K")
+        self.searchHint.setObjectName("searchHint")
+        self.searchHint.setFont(ui_font(11, bold=True))
+        self.searchHint.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        self.searchHint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.searchHint.setFixedHeight(28)
+        self.searchHint.setMinimumWidth(40)
+        self.searchHint.setStyleSheet(
+            f"QLabel#searchHint{{color:{TEXT_PRIMARY};background:rgba(255,255,255,0.10);"
+            f"border:none;border-radius:14px;padding:0 12px;}}"
+        )
+        search_row.addWidget(self.searchHint)
+        self.AddBtn = PaintedPillButton(
+            "Add", kind=PaintedPillButton.KIND_SILVER, height=36
+        )
         self.AddBtn.setObjectName("AddBtn")
-        self.AddBtn.setFixedSize(68, 40)
-        self.AddBtn.setFont(ui_font(13, bold=True))
-        self.AddBtn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        composer_row.addWidget(self.AddBtn)
+        self.AddBtn.setMinimumWidth(72)
+        self.AddBtn.setFont(ui_font(12, bold=True))
+        self.AddBtn.setAutoDefault(False)
+        self.AddBtn.setDefault(False)
+        search_row.addWidget(self.AddBtn)
         self.DownloadBtn = self.AddBtn
-        self.composer.hide()
-        root.addWidget(self.composer)
-        root.addSpacing(12)
+        self.composer = self.searchBar
+        self.linkRow = self.searchBar
+        shell.addWidget(self.searchBar, 0, 1)
 
-        # Queue / History text tabs — one list area switches underneath
+        # Header action icons removed — Downloads / Library / Settings live in the side nav;
+        # window close uses native chrome / tray. Keep hidden stubs for wiring + tests.
+        self.SettingsBtn = LucideIconButton(
+            "settings", self.centralwidget, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
+        )
+        self.SettingsBtn.setObjectName("SettingsBtn")
+        self.SettingsBtn.hide()
+        self.Closed = LucideIconButton(
+            "x", self.centralwidget, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
+        )
+        self.Closed.setObjectName("Closed")
+        self.Closed.hide()
+
+        # Compat brand (hidden) — always parented so they never become blank windows.
+        self.brandLogo = QtWidgets.QLabel(self.centralwidget)
+        self.brandLogo.hide()
+        self.title = QtWidgets.QLabel("Shazify", self.centralwidget)
+        self.title.setObjectName("title")
+        self.title.hide()
+        self.author = QtWidgets.QLabel("", self.centralwidget)
+        self.author.hide()
+        self.LinkToggleBtn = LucideIconButton(
+            "search", self.centralwidget, size=LUCIDE_HIT, icon=LUCIDE_GLYPH
+        )
+        self.LinkToggleBtn.setObjectName("LinkToggleBtn")
+        self.LinkToggleBtn.setCheckable(True)
+        self.LinkToggleBtn.setChecked(True)
+        self.LinkToggleBtn.hide()
+        self.nowPlayingHero = None
+
+        # —— Content pane (view stack) ——
+        self.contentPane = QtWidgets.QFrame()
+        self.contentPane.setObjectName("contentPane")
+        self.contentPane.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.mainColumn = self.contentPane
+        content_lay = QtWidgets.QVBoxLayout(self.contentPane)
+        content_lay.setContentsMargins(0, 0, 0, 0)
+        content_lay.setSpacing(0)
+
+        self.viewStack = QtWidgets.QStackedWidget()
+        self.viewStack.setObjectName("viewStack")
+
+        # View 0: Home
+        self.homeView = HomeView()
+        self.viewStack.addWidget(self.homeView)
+
+        # View 1: Library (segments + lists)
+        self.libraryHost = QtWidgets.QWidget()
+        lib = QtWidgets.QVBoxLayout(self.libraryHost)
+        lib.setContentsMargins(INSET_CONTENT, INSET_CONTENT, INSET_CONTENT, SPACE_LG)
+        lib.setSpacing(0)
+
+        # Title + subtitle left · primary CTA right (Playlists mock).
+        sec_head = QtWidgets.QHBoxLayout()
+        sec_head.setSpacing(SPACE_MD)
+        sec_left = QtWidgets.QVBoxLayout()
+        sec_left.setSpacing(SPACE_SM)
+        self.sectionTitle = QtWidgets.QLabel("Library")
+        self.sectionTitle.setObjectName("sectionTitle")
+        self.sectionTitle.setFont(ui_font(28, bold=True))
+        sec_left.addWidget(self.sectionTitle)
+        self.sectionSub = QtWidgets.QLabel("Queue, local files, and playlists.")
+        self.sectionSub.setObjectName("sectionSub")
+        self.sectionSub.setFont(ui_font(13))
+        sec_left.addWidget(self.sectionSub)
+        sec_head.addLayout(sec_left, 1)
+        self.NewPlaylistBtn = PaintedPillButton(
+            "+ New playlist",
+            kind=PaintedPillButton.KIND_SILVER,
+            height=40,
+        )
+        self.NewPlaylistBtn.setObjectName("NewPlaylistBtn")
+        self.NewPlaylistBtn.setFont(ui_font(13, bold=True))
+        self.NewPlaylistBtn.setMinimumWidth(148)
+        self.NewPlaylistBtn.hide()
+        sec_head.addWidget(
+            self.NewPlaylistBtn,
+            0,
+            QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignRight,
+        )
+        lib.addLayout(sec_head)
+        lib.addSpacing(SPACE_LG)
+
         tab_head = QtWidgets.QHBoxLayout()
-        tab_head.setContentsMargins(2, 0, 2, 0)
-        tab_head.setSpacing(14)
-
-        self.queueTab = QtWidgets.QPushButton("Queue")
-        self.queueTab.setObjectName("queueTab")
-        self.queueTab.setFont(ui_font(13, bold=True))
-        self.queueTab.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.queueTab.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.queueTab.setProperty("active", "true")
-        tab_head.addWidget(self.queueTab, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-
-        self.queueCount = QtWidgets.QLabel("0")
-        self.queueCount.setObjectName("queueCount")
-        self.queueCount.setFont(ui_font(11))
-        tab_head.addWidget(self.queueCount, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-
-        self.historyTab = QtWidgets.QPushButton("History")
-        self.historyTab.setObjectName("historyTab")
-        self.historyTab.setFont(ui_font(13, bold=True))
-        self.historyTab.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.historyTab.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.historyTab.setProperty("active", "false")
-        tab_head.addWidget(self.historyTab, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
-
-        # Compat aliases for older code paths
-        self.queueLabel = self.queueTab
-        self.historyLabel = self.historyTab
-
+        tab_head.setSpacing(SPACE_MD)
+        tab_head.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.listSeg = SegmentedTabs(["Queue", "History", "Playlists"])
+        self.listSeg.setObjectName("listSeg")
+        tab_head.addWidget(self.listSeg, 0)
         tab_head.addStretch(1)
-        self.ClearQueueBtn = QtWidgets.QPushButton("Clear")
+        self.ClearQueueBtn = PaintedPillButton("Clear", height=36)
         self.ClearQueueBtn.setObjectName("ClearQueueBtn")
-        self.ClearQueueBtn.setFont(ui_font(11))
-        self.ClearQueueBtn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.ClearQueueBtn.setFont(ui_font(12, bold=True))
+        self.ClearQueueBtn.setText("Clear")  # recompute width after bold font
         tab_head.addWidget(self.ClearQueueBtn)
         self.ClearHistoryBtn = self.ClearQueueBtn
-        root.addLayout(tab_head)
-        root.addSpacing(8)
+        self.tabHeadHost = QtWidgets.QWidget()
+        self.tabHeadHost.setObjectName("tabHeadHost")
+        self.tabHeadHost.setLayout(tab_head)
+        lib.addWidget(self.tabHeadHost)
+        lib.addSpacing(SPACE_LG)
+
+        self.queueTab = self.listSeg._buttons[0]
+        self.historyTab = self.listSeg._buttons[1]
+        self.playlistsTab = self.listSeg._buttons[2]
+        self.queueLabel = self.queueTab
+        self.historyLabel = self.historyTab
+        self.queueCount = QtWidgets.QLabel("0")
+        self.queueCount.setObjectName("queueCount")
+        self.queueCount.hide()
 
         self.listTabs = QtWidgets.QStackedWidget()
         self.listTabs.setObjectName("listTabs")
 
         self.queueStack = QtWidgets.QStackedWidget()
         self.queueStack.setObjectName("queueStack")
-
         self.emptyState = QtWidgets.QFrame()
         self.emptyState.setObjectName("emptyState")
+        self.emptyState.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        self.emptyState.setStyleSheet(
+            f"QFrame#emptyState{{"
+            f"background:rgba(255,255,255,0.03);"
+            f"border:none;"
+            f"border-radius:{RADIUS_ROW}px;}}"
+        )
         empty_layout = QtWidgets.QVBoxLayout(self.emptyState)
-        empty_layout.setContentsMargins(12, 24, 12, 24)
-        empty_layout.setSpacing(6)
+        empty_layout.setContentsMargins(SPACE_XL, SPACE_3XL + SPACE_LG, SPACE_XL, SPACE_2XL)
+        empty_layout.setSpacing(SPACE_SM)
         empty_layout.addStretch(1)
         self.emptyGlyph = QtWidgets.QLabel("")
         self.emptyGlyph.hide()
         self.emptyTitle = QtWidgets.QLabel("No tracks yet")
         self.emptyTitle.setObjectName("emptyTitle")
         self.emptyTitle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.emptyTitle.setFont(ui_font(14, bold=True))
+        self.emptyTitle.setFont(ui_font(18, bold=True))
         empty_layout.addWidget(self.emptyTitle)
-        self.emptyHint = QtWidgets.QLabel("Add what’s playing in Spotify")
+        self.emptyHint = QtWidgets.QLabel("Paste a Spotify link above to start a queue")
         self.emptyHint.setObjectName("emptyHint")
         self.emptyHint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.emptyHint.setFont(ui_font(12))
+        self.emptyHint.setFont(ui_font(13))
         self.emptyHint.setWordWrap(True)
         empty_layout.addWidget(self.emptyHint)
         empty_layout.addStretch(1)
         self.queueStack.addWidget(self.emptyState)
 
-        self.QueueList = QtWidgets.QListWidget()
+        self.QueueList = FadeScrollList()
         self.QueueList.setObjectName("QueueList")
-        self.QueueList.setSpacing(0)
-        self.QueueList.setUniformItemSizes(False)
+        self.QueueList.setSpacing(LIST_GAP)
         self.QueueList.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
-        self.QueueList.setVerticalScrollMode(
-            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
-        )
-        self.QueueList.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.QueueList.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.queueStack.addWidget(self.QueueList)
         self.listTabs.addWidget(self.queueStack)
 
-        self.HistoryList = QtWidgets.QListWidget()
+        self.HistoryList = FadeScrollList()
         self.HistoryList.setObjectName("HistoryList")
-        self.HistoryList.setSpacing(0)
-        self.HistoryList.setUniformItemSizes(False)
+        self.HistoryList.setSpacing(LIST_GAP)
         self.HistoryList.setSelectionMode(
-            QtWidgets.QAbstractItemView.SelectionMode.NoSelection
-        )
-        self.HistoryList.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.HistoryList.setHorizontalScrollBarPolicy(
-            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        self.HistoryList.setVerticalScrollMode(
-            QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
         self.listTabs.addWidget(self.HistoryList)
-        root.addWidget(self.listTabs, 1)
-        root.addSpacing(12)
 
-        # Preview / Tags live in Settings; keep hidden checks for wiring + tests
-        self.showPreviewCheck = CheckBox()
-        self.showPreviewCheck.setObjectName("showPreviewCheck")
-        self.showPreviewCheck.setText("Preview")
-        self.showPreviewCheck.hide()
-        self.AddMetaDataCheck = CheckBox()
-        self.AddMetaDataCheck.setObjectName("AddMetaDataCheck")
-        self.AddMetaDataCheck.setText("Tags")
-        self.AddMetaDataCheck.hide()
-        self.version = QtWidgets.QLabel("2.9.0")
-        self.version.setObjectName("version")
-        self.version.hide()
+        self.playlistStack = QtWidgets.QStackedWidget()
+        self.playlistStack.setObjectName("playlistStack")
+        self.PlaylistList = FadeScrollList()
+        self.PlaylistList.setObjectName("PlaylistList")
+        self.PlaylistList.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
+        self.PlaylistList.setFlow(QtWidgets.QListView.Flow.LeftToRight)
+        self.PlaylistList.setWrapping(True)
+        self.PlaylistList.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
+        self.PlaylistList.setMovement(QtWidgets.QListView.Movement.Static)
+        self.PlaylistList.setUniformItemSizes(True)
+        self.PlaylistList.setSpacing(SPACE_LG)
+        self.PlaylistList.setGridSize(QtCore.QSize(220, 268))
+        self.PlaylistList.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.playlistStack.addWidget(self.PlaylistList)
 
+        self.playlistDetail = QtWidgets.QWidget()
+        detail_lay = QtWidgets.QVBoxLayout(self.playlistDetail)
+        detail_lay.setContentsMargins(0, 0, 0, 0)
+        detail_lay.setSpacing(SPACE_SM)
+        detail_head = QtWidgets.QHBoxLayout()
+        self.playlistBackBtn = PaintedPillButton("← Back", height=36)
+        self.playlistBackBtn.setObjectName("playlistBackBtn")
+        self.playlistBackBtn.setFont(ui_font(12, bold=True))
+        detail_head.addWidget(self.playlistBackBtn)
+        self.playlistDetailTitle = QtWidgets.QLabel("Playlist")
+        self.playlistDetailTitle.setObjectName("playlistDetailTitle")
+        self.playlistDetailTitle.setFont(ui_font(16, bold=True))
+        detail_head.addWidget(self.playlistDetailTitle, 1)
+        detail_lay.addLayout(detail_head)
+        self.PlaylistTracksList = FadeScrollList()
+        self.PlaylistTracksList.setObjectName("PlaylistTracksList")
+        self.PlaylistTracksList.setSpacing(LIST_GAP)
+        detail_lay.addWidget(self.PlaylistTracksList, 1)
+        self.playlistStack.addWidget(self.playlistDetail)
+        self.listTabs.addWidget(self.playlistStack)
+
+        self.listShell = QtWidgets.QWidget()
+        shell_stack = QtWidgets.QGridLayout(self.listShell)
+        shell_stack.setContentsMargins(0, 0, 0, 0)
+        shell_stack.setSpacing(0)
+        shell_stack.addWidget(self.listTabs, 0, 0)
+
+        self.listFooter = QtWidgets.QWidget()
+        self.listFooter.setObjectName("listFooter")
+        self.listFooter.setStyleSheet("QWidget#listFooter{background:transparent;}")
+        # Stay height-for-content — filling the grid cell steals clicks from the list.
+        self.listFooter.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Maximum,
+        )
+        foot_list = QtWidgets.QVBoxLayout(self.listFooter)
+        foot_list.setContentsMargins(0, SPACE_SM, 0, 0)
+        foot_list.setSpacing(SPACE_SM)
         self.statusMsg = StatusBanner()
         self.statusMsg.setObjectName("statusMsg")
-        root.addWidget(self.statusMsg)
-        root.addSpacing(10)
-
+        foot_list.addWidget(self.statusMsg)
         self.DownloadListBtn = DownloadButton()
         self.DownloadListBtn.setEnabled(False)
-        root.addWidget(self.DownloadListBtn)
-        root.addSpacing(8)
-
-        # Kept for wiring/tests; the Download button itself is the progress shape.
+        foot_list.addWidget(self.DownloadListBtn)
         self.SongDownloadprogress = ProgressLine()
         self.SongDownloadprogress.setObjectName("SongDownloadprogress")
         self.SongDownloadprogress.setFixedHeight(3)
         self.SongDownloadprogress.hide()
-        root.addWidget(self.SongDownloadprogress)
+        foot_list.addWidget(self.SongDownloadprogress)
+        shell_stack.addWidget(
+            self.listFooter, 0, 0, QtCore.Qt.AlignmentFlag.AlignBottom
+        )
+        self.listFooter.raise_()
+        lib.addWidget(self.listShell, 1)
+        self.viewStack.addWidget(self.libraryHost)
 
-        self.AlbumName = QtWidgets.QLabel("")
+        content_lay.addWidget(self.viewStack, 1)
+        shell.addWidget(self.contentPane, 1, 1)
+
+        # —— Preview (right) ——
+        self.previewHost = QtWidgets.QFrame()
+        self.previewHost.setObjectName("previewHost")
+        self.previewHost.setMinimumWidth(265)
+        self.previewHost.setMaximumWidth(325)
+        self.previewHost.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        shell.addWidget(self.previewHost, 0, 2, 2, 1)
+
+        self.previewDivider = QtWidgets.QFrame(self.centralwidget)
+        self.previewDivider.setObjectName("previewDivider")
+        self.previewDivider.hide()
+
+        # —— Player (full width) ——
+        self.stickyFooter = QtWidgets.QWidget()
+        self.stickyFooter.setObjectName("stickyFooter")
+        foot = QtWidgets.QVBoxLayout(self.stickyFooter)
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(0)
+        self.actionStack = QtWidgets.QStackedWidget()
+        self.actionStack.setObjectName("actionStack")
+        self._actionDownloadShim = QtWidgets.QWidget()
+        self.actionStack.addWidget(self._actionDownloadShim)
+        self.PlayerBar = PlayerBar()
+        self.actionStack.addWidget(self.PlayerBar)
+        self.actionStack.setCurrentIndex(1)
+        foot.addWidget(self.actionStack)
+        shell.addWidget(self.stickyFooter, 2, 0, 1, 3)
+
+        # Hidden settings checkboxes (parented — unparented QWidget == blank OS window)
+        self.showPreviewCheck = CheckBox(self.centralwidget)
+        self.showPreviewCheck.setObjectName("showPreviewCheck")
+        self.showPreviewCheck.setText("Preview")
+        self.showPreviewCheck.hide()
+        self.AddMetaDataCheck = CheckBox(self.centralwidget)
+        self.AddMetaDataCheck.setObjectName("AddMetaDataCheck")
+        self.AddMetaDataCheck.setText("Tags")
+        self.AddMetaDataCheck.hide()
+        self.version = QtWidgets.QLabel("2.9.0", self.centralwidget)
+        self.version.setObjectName("version")
+        self.version.hide()
+
+        self.AlbumName = QtWidgets.QLabel("", self.centralwidget)
         self.AlbumName.hide()
-        self.MainSongName = QtWidgets.QLabel("")
+        self.MainSongName = QtWidgets.QLabel("", self.centralwidget)
         self.MainSongName.hide()
-        self.PlaylistMsg_2 = QtWidgets.QLabel("")
+        self.PlaylistMsg_2 = QtWidgets.QLabel("", self.centralwidget)
         self.PlaylistMsg_2.hide()
-        self.Select_Home = QtWidgets.QPushButton("")
+        self.Select_Home = QtWidgets.QPushButton("", self.centralwidget)
         self.Select_Home.hide()
         self.CounterLabel = self.queueCount
-        self.horizontalLayoutWidget_5 = QtWidgets.QWidget()
+        self.horizontalLayoutWidget_5 = QtWidgets.QWidget(self.centralwidget)
         self.horizontalLayoutWidget_5.hide()
         self.horizontalLayoutWidget_5.setLayout(QtWidgets.QHBoxLayout())
+        self.sizeGrip = None
+        self.glassMain = self.contentPane
 
         MainWindow.setCentralWidget(self.centralwidget)
         self.retranslateUi(MainWindow)
@@ -403,21 +502,25 @@ class Ui_MainWindow(object):
         MainWindow.setWindowTitle(_translate("MainWindow", "Shazify"))
         self.title.setText(_translate("MainWindow", "Shazify"))
         self.PlaylistLink.setPlaceholderText(
-            _translate("MainWindow", "Paste link, or Add what’s playing")
+            _translate(
+                "MainWindow",
+                "Paste Spotify link (track, album or playlist)…",
+            )
         )
         self.AddBtn.setText(_translate("MainWindow", "Add"))
         self.ClearQueueBtn.setText(_translate("MainWindow", "Clear"))
+        self.NewPlaylistBtn.setText(_translate("MainWindow", "+ New playlist"))
         self.DownloadListBtn.setText(_translate("MainWindow", "Download"))
         self.queueCount.setText(_translate("MainWindow", "0"))
-        self.queueTab.setText(_translate("MainWindow", "Queue"))
-        self.historyTab.setText(_translate("MainWindow", "History"))
         self.emptyTitle.setText(_translate("MainWindow", "No tracks yet"))
         self.emptyHint.setText(
-            _translate("MainWindow", "Add what’s playing in Spotify")
+            _translate("MainWindow", "Paste a Spotify link above")
         )
         self.statusMsg.setText(_translate("MainWindow", "Ready"))
         self.showPreviewCheck.setText(_translate("MainWindow", "Preview"))
         self.AddMetaDataCheck.setText(_translate("MainWindow", "Tags"))
-        if hasattr(self, "LinkToggleBtn"):
-            self.LinkToggleBtn.setToolTip(_translate("MainWindow", "Paste link"))
-            self.LinkToggleBtn.setAccessibleName(_translate("MainWindow", "Paste link"))
+        self.playlistBackBtn.setText(_translate("MainWindow", "← Back"))
+        self.sectionTitle.setText(_translate("MainWindow", "Library"))
+        self.sectionSub.setText(
+            _translate("MainWindow", "Queue, local files, and playlists.")
+        )
