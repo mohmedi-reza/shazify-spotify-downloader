@@ -13,6 +13,7 @@ We currently support the active development branch and the latest 2.x release li
 | Version | Supported |
 | ------: | :-------: |
 | main    | ✅        |
+| 2.12.4  | ✅        |
 | 2.12.3  | ✅        |
 | 2.12.2  | ❌        |
 | 2.12.1  | ❌        |

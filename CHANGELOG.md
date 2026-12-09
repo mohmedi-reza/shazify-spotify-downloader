@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.4] - 2026-12-09
+
+### Fixed
+- **Windows Setup packaging**: Git Bash `/D` defines for makensis (literal `//D` with full MSYS exclude printed usage and failed the build).
+- **macOS `.pkg` expand check**: destination path must not exist before `pkgutil --expand`.
+- **macOS arm64 boot smoke**: use `--ci-smoke` (Qt load without tray/MainWindow) so headless runners stop segfaulting the release job.
+
 ## [2.12.3] - 2026-12-09
 
 ### Fixed
@@ -595,7 +602,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.3...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.4...HEAD
+[2.12.4]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.3...v2.12.4
 [2.12.3]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.2...v2.12.3
 [2.12.2]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...v2.12.2
 [2.12.1]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.1

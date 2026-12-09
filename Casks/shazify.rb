@@ -6,7 +6,7 @@
 cask "shazify" do
   arch intel: "-Intel"
 
-  version "2.12.3"
+  version "2.12.4"
   # both shas are recomputed and rewritten by the release workflow
   sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
          intel: "0000000000000000000000000000000000000000000000000000000000000000"

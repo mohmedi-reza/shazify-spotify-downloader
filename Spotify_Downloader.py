@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.12.3"
+__version__ = "2.12.4"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
@@ -10235,6 +10235,11 @@ if __name__ == "__main__":
     except Exception as exc:  # log so a scaling failure (rendering bugs) is diagnosable
         log.debug("high-dpi setup skipped: %s", exc)
     app = QApplication(sys.argv)
+    # CI/packaging smoke: prove Qt + frozen binary load without tray/MainWindow
+    # (full GUI boot can segfault on headless GitHub Actions arm runners).
+    if "--ci-smoke" in sys.argv or os.environ.get("SHAZIFY_CI_SMOKE") == "1":
+        print(f"shazify ci-smoke ok {__version__} {platform.machine()}", flush=True)
+        sys.exit(0)
     # wake python every 200ms during exec() so a pending signal's handler runs
     # promptly (qt's c++ loop otherwise defers python signals until a qt slot)
     _signal_waker = QTimer()

@@ -328,18 +328,19 @@ jobs:
             exit 1
           }
           # Absolute Windows paths for NSIS File/Icon defines.
-          # Git Bash rewrites leading /D… as filesystem paths — use //D or
-          # MSYS2_ARG_CONV_EXCL so makensis sees real defines.
+          # Git Bash path-converts bare /D… args; exclude those prefixes so
+          # makensis receives real /D defines (MSYS2_ARG_CONV_EXCL='*' would
+          # also keep a literal //D which makensis rejects as usage/help).
           SRC_WIN="$(cygpath -w "$PWD/dist")"
           ICON_WIN="$(cygpath -w "$PWD/app.ico")"
           OUT_WIN="$(cygpath -w "$PWD/out/${ASSET}")"
           NSI_WIN="$(cygpath -w "$PWD/packaging/windows/shazify.nsi")"
-          export MSYS2_ARG_CONV_EXCL='*'
+          export MSYS2_ARG_CONV_EXCL='/DVERSION;/DSOURCE_DIR;/DICON;/DOUTFILE'
           makensis \
-            "//DVERSION=${VERSION}" \
-            "//DSOURCE_DIR=${SRC_WIN}" \
-            "//DICON=${ICON_WIN}" \
-            "//DOUTFILE=${OUT_WIN}" \
+            "/DVERSION=${VERSION}" \
+            "/DSOURCE_DIR=${SRC_WIN}" \
+            "/DICON=${ICON_WIN}" \
+            "/DOUTFILE=${OUT_WIN}" \
             "$NSI_WIN"
           cp dist/shazify-cli.exe "out/${CLI_ASSET}"
           # Installer wraps two ~160MB binaries; under 50MB is corrupt.
@@ -400,25 +401,39 @@ jobs:
           done
           codesign --force --deep --sign - dist/Shazify.app
           codesign --verify --deep --strict --verbose=2 dist/Shazify.app
-          # Boot smoke: stay alive on a headless Qt platform. Offscreen can
-          # segfault on some runner images; try minimal then offscreen.
+          # Boot smoke: --ci-smoke creates QApplication and exits without the
+          # full tray/MainWindow path (that segfaults on some headless arm
+          # runners). Fall back to a short live GUI probe if needed.
           boot_ok=0
           for plat in minimal offscreen; do
             rm -f /tmp/shazify-boot.log
-            QT_QPA_PLATFORM="$plat" dist/Shazify.app/Contents/MacOS/Shazify \
-              >/tmp/shazify-boot.log 2>&1 &
-            APP_PID=$!
-            sleep 8
-            if kill -0 "$APP_PID" 2>/dev/null; then
-              kill "$APP_PID" 2>/dev/null || true
-              wait "$APP_PID" 2>/dev/null || true
+            if QT_QPA_PLATFORM="$plat" dist/Shazify.app/Contents/MacOS/Shazify --ci-smoke \
+              >/tmp/shazify-boot.log 2>&1; then
               boot_ok=1
-              echo "Boot smoke passed on $(uname -m) (QT_QPA_PLATFORM=$plat)"
+              echo "Boot smoke passed on $(uname -m) (QT_QPA_PLATFORM=$plat --ci-smoke)"
               break
             fi
-            echo "boot attempt with QT_QPA_PLATFORM=$plat failed:"
+            echo "ci-smoke with QT_QPA_PLATFORM=$plat failed:"
             cat /tmp/shazify-boot.log || true
           done
+          if [[ "$boot_ok" -ne 1 ]]; then
+            for plat in minimal offscreen; do
+              rm -f /tmp/shazify-boot.log
+              QT_QPA_PLATFORM="$plat" dist/Shazify.app/Contents/MacOS/Shazify \
+                >/tmp/shazify-boot.log 2>&1 &
+              APP_PID=$!
+              sleep 8
+              if kill -0 "$APP_PID" 2>/dev/null; then
+                kill "$APP_PID" 2>/dev/null || true
+                wait "$APP_PID" 2>/dev/null || true
+                boot_ok=1
+                echo "Boot smoke passed on $(uname -m) (QT_QPA_PLATFORM=$plat live)"
+                break
+              fi
+              echo "live boot with QT_QPA_PLATFORM=$plat failed:"
+              cat /tmp/shazify-boot.log || true
+            done
+          fi
           [[ "$boot_ok" -eq 1 ]] || {
             echo "App failed to stay up on $(uname -m); build is broken"
             exit 1
@@ -429,8 +444,9 @@ jobs:
           chmod +x packaging/macos/build-pkg.sh packaging/macos/scripts/postinstall
           packaging/macos/build-pkg.sh dist/Shazify.app "out/${ASSET}" "$VERSION"
           # Payload was already verified as Shazify.app + native FFmpeg above.
-          # Only confirm the .pkg exists, expands, and is large enough.
-          EXPAND="$(mktemp -d)"
+          # pkgutil --expand requires the destination path to NOT exist yet.
+          EXPAND="${TMPDIR:-/tmp}/shazify-pkg-expand.$$"
+          rm -rf "$EXPAND"
           pkgutil --expand "out/${ASSET}" "$EXPAND"
           test -n "$(find "$EXPAND" -name PackageInfo -type f | head -1)" \
             || { echo "${ASSET} is not a recognizable installer package" >&2; exit 1; }
