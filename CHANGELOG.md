@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **lyrics come without timing marks.** some LRCLIB records keep their synced lyrics in the plain-text field, and the "[00:17.09]" stamps went into the file at the start of every line. the stamps, word timings and "[ar: ...]" header lines are removed now, along with trailing spaces and runs of blank lines; section markers like "[Chorus]" stay. across 538 real lyrics from 21 countries' charts, one record had timing marks and 19 had stray whitespace, and nothing else changed.
+## [2.10.0] - 2026-12-09
+
+### Added
+- **Windows now-playing and global hotkeys.** Ctrl+Shift+D downloads the playing Spotify track and Ctrl+Shift+A queues it, using `RegisterHotKey` (no Accessibility-style prompt). Now-playing comes from System Media Transport Controls via PowerShell, with a public search fallback for the track URL. The first-run setup dialog explains that Windows has no Automation/Accessibility toggles like macOS.
+- **Windows x64 CI build workflow** (`build-windows.yml`) for a one-shot installer artifact without a full multi-platform release run.
 
 ### Changed
-- **the weekly upstream check covers lyrics.** it fetches a known song through the app's own LRCLIB client and fails if the text is missing or carries timing marks. lyrics fail soft in the app by design, so this is the only place a change at LRCLIB would show.
-- **the release's CVE check covers the dependencies that are bundled.** it scanned an SBOM that lists only the built binaries, which a scanner cannot see inside, so it passed whatever the lock pinned. it now also scans the hash lock the binaries are built from, and a known-vulnerable pin stops the release. checked by hand against 2.9.0's lock when this was found: none of its 19 pins has a known vulnerability.
+- **the desktop shell is a glass three-column layout.** side nav, content, preview rail, and bottom player match the web mock: soft fills instead of borders, painted pills (macOS ignores QSS radius on QPushButton), home cover hero, playlist card grid, and a black native macOS titlebar.
+- **Clear works on History as well as Queue.** the History empty state is a quiet glass panel instead of a bare list row.
+- **system UI fonts** (SF / Segoe) replace missing Inter, so the Qt font warning is gone and the shipped app matches the OS.
+
+### Fixed
+- **preview progress no longer leaves a white hairline** when idle; the year chip shows again from the release date.
+- **context menus stay inside the window**, drop the extra border chrome, and use Lucide icons.
+- **lyrics come without timing marks.** some LRCLIB records keep their synced lyrics in the plain-text field, and the "[00:17.09]" stamps went into the file at the start of every line. the stamps, word timings and "[ar: ...]" header lines are removed now, along with trailing spaces and runs of blank lines; section markers like "[Chorus]" stay. across 538 real lyrics from 21 countries' charts, one record had timing marks and 19 had stray whitespace, and nothing else changed.
+
+### Notes
+- **the weekly upstream check covers lyrics.** it fetches a known song through the app's own LRCLIB client and fails if the text is missing or carries timing marks.
+- **the release's CVE check covers the dependencies that are bundled.** it also scans the hash lock the binaries are built from.
 
 ## [2.9.0] - 2026-11-29
 
@@ -533,7 +546,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...HEAD
+[2.10.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.8.0...v2.9.0
 [2.8.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.6.0...v2.7.0

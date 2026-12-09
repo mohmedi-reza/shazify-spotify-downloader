@@ -30,8 +30,8 @@ if is_windows:
     )
     win_version_info = VSVersionInfo(
         ffi=FixedFileInfo(
-            filevers=(2, 9, 0, 0),
-            prodvers=(2, 9, 0, 0),
+            filevers=(2, 10, 0, 0),
+            prodvers=(2, 10, 0, 0),
             mask=0x3F,
             flags=0x0,
             OS=0x40004,       # VOS_NT_WINDOWS32
@@ -43,12 +43,12 @@ if is_windows:
                 StringTable('040904B0', [
                     StringStruct('CompanyName', 'Sunny Jayendra Patel'),
                     StringStruct('FileDescription', 'Shazify - Spotify Playlist Downloader'),
-                    StringStruct('FileVersion', '2.9.0.0'),
+                    StringStruct('FileVersion', '2.10.0.0'),
                     StringStruct('InternalName', 'Shazify'),
                     StringStruct('LegalCopyright', 'Copyright (C) 2026 Sunny Jayendra Patel'),
                     StringStruct('OriginalFilename', 'Shazify.exe'),
                     StringStruct('ProductName', 'Shazify'),
-                    StringStruct('ProductVersion', '2.9.0.0'),
+                    StringStruct('ProductVersion', '2.10.0.0'),
                 ]),
             ]),
             VarFileInfo([VarStruct('Translation', [0x0409, 0x04B0])]),
@@ -159,8 +159,8 @@ if is_mac:
             'CFBundleGetInfoString': 'Spotify Playlist Downloader',
             'CFBundleIdentifier': 'com.mohmedi.reza.shazify',
             'CFBundleIconFile': 'app',
-            'CFBundleVersion': '2.9.0',
-            'CFBundleShortVersionString': '2.9.0',
+            'CFBundleVersion': '2.10.0',
+            'CFBundleShortVersionString': '2.10.0',
             'NSHumanReadableCopyright': '© 2026 Sunny Jayendra Patel',
             'NSHighResolutionCapable': True,
             'NSAppleEventsUsageDescription': (
