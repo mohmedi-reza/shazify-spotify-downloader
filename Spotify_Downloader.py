@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
