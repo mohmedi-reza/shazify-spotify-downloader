@@ -91,6 +91,9 @@ jobs:
   build:
     name: Build
     needs: validate
+    # macos-14 arm runners are less starved than macos-15; don't block the
+    # whole release if that one leg is cancelled while queued.
+    continue-on-error: ${{ matrix.runner == 'macos-14' }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +107,8 @@ jobs:
             runner: ubuntu-24.04
             asset: Shazify-Linux
           - platform: macos
-            runner: macos-15
+            # Prefer macos-14 for arm64 availability on GitHub-hosted pools.
+            runner: macos-14
             asset: Shazify-macOS.pkg
           # Intel Macs cannot run arm64 binaries (Rosetta translates one way,
           # x86_64 -> arm64), so Intel gets its own native build (#79).
@@ -131,6 +135,9 @@ jobs:
     name: Upload to Release
     runs-on: ubuntu-latest
     needs: [build]
+    # continue-on-error on the arm leg can leave needs.build as success; also
+    # allow upload when that leg was cancelled while still queued.
+    if: ${{ always() && !cancelled() && needs.build.result != 'failure' }}
     timeout-minutes: 15
     permissions:
       contents: write       # upload assets + publish the draft
