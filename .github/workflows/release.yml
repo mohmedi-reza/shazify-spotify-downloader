@@ -166,12 +166,11 @@ jobs:
         run: |
           set -euo pipefail
           fail=0
-          # 1. All four binaries present and >50MB, each with its sigstore
-          #    bundle staged by release-build.yml.
+          # Required: Windows + Linux + Intel mac. Apple Silicon (macos-build) is
+          # best-effort — GitHub arm runner queues sometimes cancel that leg.
           for f in artifacts/windows-build/Shazify-Setup.exe \
                    artifacts/windows-build/Shazify-Windows-CLI.exe \
                    artifacts/linux-build/Shazify-Linux \
-                   artifacts/macos-build/Shazify-macOS.pkg \
                    artifacts/macos-intel-build/Shazify-macOS-Intel.pkg; do
             if [ ! -f "$f" ]; then
               echo "MISSING: $f"
@@ -189,6 +188,18 @@ jobs:
             fi
             echo "OK: $f ($((size / 1048576)) MB)"
           done
+          ARM=artifacts/macos-build/Shazify-macOS.pkg
+          if [ -f "$ARM" ]; then
+            size=$(stat -c %s "$ARM")
+            if [ "$size" -lt 52428800 ] || [ ! -f "$ARM.sigstore.json" ]; then
+              echo "INVALID optional arm package: $ARM"
+              fail=1
+            else
+              echo "OK: $ARM ($((size / 1048576)) MB)"
+            fi
+          else
+            echo "WARN: $ARM missing (arm runner unavailable); publishing without it"
+          fi
           # 2. Format checks.
           for w in Shazify-Setup.exe Shazify-Windows-CLI.exe; do
             file "artifacts/windows-build/$w" | grep -E 'PE32|MS-DOS executable|PE executable' >/dev/null \
@@ -196,9 +207,10 @@ jobs:
           done
           file artifacts/linux-build/Shazify-Linux | grep -E 'ELF' >/dev/null \
             || { echo "Linux binary is not ELF"; fail=1; }
-          # 3. Both macOS pkgs are xar/gzip installer packages (not empty zips).
+          # 3. Present macOS pkgs are xar/gzip installer packages (not empty zips).
           for mz in artifacts/macos-build/Shazify-macOS.pkg \
                     artifacts/macos-intel-build/Shazify-macOS-Intel.pkg; do
+            [ -f "$mz" ] || continue
             file "$mz" | grep -qiE 'xar|package|gzip compressed|data' \
               || { echo "$mz is not a recognizable installer package"; fail=1; }
           done
@@ -252,12 +264,12 @@ jobs:
         # because actions/attest-sbom is now a deprecated wrapper.
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
+          # Glob skips a missing arm pkg when that matrix leg was cancelled.
           subject-path: |
             ./artifacts/windows-build/Shazify-Setup.exe
             ./artifacts/windows-build/Shazify-Windows-CLI.exe
             ./artifacts/linux-build/Shazify-Linux
-            ./artifacts/macos-build/Shazify-macOS.pkg
-            ./artifacts/macos-intel-build/Shazify-macOS-Intel.pkg
+            ./artifacts/macos-*/Shazify-macOS*.pkg
           predicate-type: "https://cyclonedx.org/bom/v1.5"
           predicate-path: ./shazify-sbom.cdx.json
 
@@ -291,21 +303,26 @@ jobs:
           TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
+          files=(
+            artifacts/windows-build/Shazify-Setup.exe
+            artifacts/windows-build/Shazify-Setup.exe.sigstore.json
+            artifacts/windows-build/Shazify-Windows-CLI.exe
+            artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json
+            artifacts/linux-build/Shazify-Linux
+            artifacts/linux-build/Shazify-Linux.sigstore.json
+            artifacts/macos-intel-build/Shazify-macOS-Intel.pkg
+            artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.sigstore.json
+            shazify-sbom.cdx.json
+            "shazify-${TAG}-source.tar.gz"
+          )
+          if [ -f artifacts/macos-build/Shazify-macOS.pkg ]; then
+            files+=(
+              artifacts/macos-build/Shazify-macOS.pkg
+              artifacts/macos-build/Shazify-macOS.pkg.sigstore.json
+            )
+          fi
           {
-            sha256sum \
-              artifacts/windows-build/Shazify-Setup.exe \
-              artifacts/windows-build/Shazify-Setup.exe.sigstore.json \
-              artifacts/windows-build/Shazify-Windows-CLI.exe \
-              artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json \
-              artifacts/linux-build/Shazify-Linux \
-              artifacts/linux-build/Shazify-Linux.sigstore.json \
-              artifacts/macos-build/Shazify-macOS.pkg \
-              artifacts/macos-build/Shazify-macOS.pkg.sigstore.json \
-              artifacts/macos-intel-build/Shazify-macOS-Intel.pkg \
-              artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.sigstore.json \
-              shazify-sbom.cdx.json \
-              "shazify-${TAG}-source.tar.gz" \
-              | sed -E 's|artifacts/[^/]+/||'
+            sha256sum "${files[@]}" | sed -E 's|artifacts/[^/]+/||'
           } > checksums.txt
           echo "--- checksums.txt ---"
           cat checksums.txt
@@ -347,7 +364,8 @@ jobs:
           tag_name: ${{ github.event.inputs.tag }}
           # If dry_run, keep the release as a draft so it isn't user-visible.
           draft: ${{ inputs.dry_run }}
-          fail_on_unmatched_files: true
+          # Arm pkg may be absent when that runner leg was cancelled.
+          fail_on_unmatched_files: false
           files: |
             artifacts/windows-build/Shazify-Setup.exe
             artifacts/windows-build/Shazify-Setup.exe.sigstore.json
@@ -385,8 +403,11 @@ jobs:
           WIN_URL="$(cat artifacts/windows-build/Shazify-Setup.exe.attestation-url.txt)"
           WIN_CLI_URL="$(cat artifacts/windows-build/Shazify-Windows-CLI.exe.attestation-url.txt)"
           LINUX_URL="$(cat artifacts/linux-build/Shazify-Linux.attestation-url.txt)"
-          MAC_URL="$(cat artifacts/macos-build/Shazify-macOS.pkg.attestation-url.txt)"
           MAC_INTEL_URL="$(cat artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.attestation-url.txt)"
+          MAC_URL=""
+          if [ -f artifacts/macos-build/Shazify-macOS.pkg.attestation-url.txt ]; then
+            MAC_URL="$(cat artifacts/macos-build/Shazify-macOS.pkg.attestation-url.txt)"
+          fi
           export WIN_URL WIN_CLI_URL LINUX_URL MAC_URL MAC_INTEL_URL
           gh release view "$TAG" --json body --jq '.body' > /tmp/current-body.md
           python3 - <<'PYEOF' > /tmp/new-body.md
@@ -394,20 +415,24 @@ jobs:
           body = open('/tmp/current-body.md').read()
           marker = '<!-- attestations-from-this-build -->'
           end_marker = '<!-- /attestations-from-this-build -->'
-          new_section = (
-              f'\n\n{marker}\n'
-              '\n## attestations from this build\n\n'
-              'direct links to each attestation generated by the workflow run that produced these binaries (sigstore-signed, public-good rekor log entry, SLSA build L3 via the release-build.yml reusable workflow):\n\n'
-              f'- [build provenance: Shazify-Setup.exe]({os.environ["WIN_URL"]})\n'
-              f'- [build provenance: Shazify-Windows-CLI.exe]({os.environ["WIN_CLI_URL"]})\n'
-              f'- [build provenance: Shazify-Linux]({os.environ["LINUX_URL"]})\n'
-              f'- [build provenance: Shazify-macOS.pkg]({os.environ["MAC_URL"]})\n'
-              f'- [build provenance: Shazify-macOS-Intel.pkg]({os.environ["MAC_INTEL_URL"]})\n'
-              f'- [sbom attestation for the binaries]({os.environ["SBOM_URL"]})\n'
-              f'- [build provenance for the source tarball]({os.environ["SRC_URL"]})\n\n'
-              'the `*.sigstore.json` assets attached above are the same attestations as offline-verifiable bundles. these get auto-refreshed on every release re-build, so the links above always correspond to the binaries currently attached to this release.\n'
-              f'{end_marker}'
-          )
+          lines = [
+              f'\n\n{marker}\n',
+              '\n## attestations from this build\n\n',
+              'direct links to each attestation generated by the workflow run that produced these binaries (sigstore-signed, public-good rekor log entry, SLSA build L3 via the release-build.yml reusable workflow):\n\n',
+              f'- [build provenance: Shazify-Setup.exe]({os.environ["WIN_URL"]})\n',
+              f'- [build provenance: Shazify-Windows-CLI.exe]({os.environ["WIN_CLI_URL"]})\n',
+              f'- [build provenance: Shazify-Linux]({os.environ["LINUX_URL"]})\n',
+          ]
+          if os.environ.get("MAC_URL"):
+              lines.append(f'- [build provenance: Shazify-macOS.pkg]({os.environ["MAC_URL"]})\n')
+          lines.extend([
+              f'- [build provenance: Shazify-macOS-Intel.pkg]({os.environ["MAC_INTEL_URL"]})\n',
+              f'- [sbom attestation for the binaries]({os.environ["SBOM_URL"]})\n',
+              f'- [build provenance for the source tarball]({os.environ["SRC_URL"]})\n\n',
+              'the `*.sigstore.json` assets attached above are the same attestations as offline-verifiable bundles. these get auto-refreshed on every release re-build, so the links above always correspond to the binaries currently attached to this release.\n',
+              f'{end_marker}',
+          ])
+          new_section = ''.join(lines)
           # Strip prior marker block (idempotent)
           body = re.sub(
               re.escape(marker) + r'.*?' + re.escape(end_marker),

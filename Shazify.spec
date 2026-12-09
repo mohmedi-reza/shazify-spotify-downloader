@@ -20,7 +20,7 @@ block_cipher = None
 is_mac = sys.platform == "darwin"
 is_windows = sys.platform == "win32"
 
-APP_VERSION = "2.12.3"
+APP_VERSION = "2.12.4"
 APP_VERSION_TUPLE = (2, 12, 3, 0)
 
 win_version_info = None
