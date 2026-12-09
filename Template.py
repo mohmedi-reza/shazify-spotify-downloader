@@ -537,7 +537,7 @@ class Ui_MainWindow(object):
         self.AddMetaDataCheck.setObjectName("AddMetaDataCheck")
         self.AddMetaDataCheck.setText("Tags")
         self.AddMetaDataCheck.hide()
-        self.version = QtWidgets.QLabel("2.11.0", self.centralwidget)
+        self.version = QtWidgets.QLabel("2.12.0", self.centralwidget)
         self.version.setObjectName("version")
         self.version.hide()
 

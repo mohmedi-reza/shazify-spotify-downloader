@@ -23,8 +23,8 @@ fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 case "$OS" in
   Darwin)
     case "$ARCH" in
-      arm64) ASSET="Shazify-macOS.zip" ;;
-      x86_64) ASSET="Shazify-macOS-Intel.zip" ;;
+      arm64) ASSET="Shazify-macOS.pkg" ;;
+      x86_64) ASSET="Shazify-macOS-Intel.pkg" ;;
       *) fail "unsupported macOS architecture: $ARCH" ;;
     esac
     SHATOOL="shasum -a 256"
@@ -54,13 +54,23 @@ say "checksum verified"
 
 mkdir -p "$BIN_DIR"
 if [ "$OS" = "Darwin" ]; then
-  APP_DIR="$HOME/Applications"
-  mkdir -p "$APP_DIR"
-  rm -rf "$APP_DIR/Shazify.app"
-  unzip -oq "$TMP/$ASSET" -d "$APP_DIR"
+  # Prefer /Applications when passwordless sudo works; otherwise expand the
+  # pkg into ~/Applications (still zero-prompt / no TTY reads).
+  APP_DIR="/Applications"
+  if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    sudo -n installer -pkg "$TMP/$ASSET" -target /
+  else
+    APP_DIR="$HOME/Applications"
+    mkdir -p "$APP_DIR"
+    rm -rf "$APP_DIR/Shazify.app" "$TMP/expanded"
+    pkgutil --expand-full "$TMP/$ASSET" "$TMP/expanded"
+    FOUND="$(find "$TMP/expanded" -name 'Shazify.app' -type d | head -1)"
+    [ -n "$FOUND" ] || fail "pkg payload missing Shazify.app"
+    ditto "$FOUND" "$APP_DIR/Shazify.app"
+  fi
   # ad-hoc signed app: clearing quarantine here is what the Homebrew cask
   # does post-install, so first launch never hits the Gatekeeper dialog
-  xattr -r -d com.apple.quarantine "$APP_DIR/Shazify.app" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$APP_DIR/Shazify.app" 2>/dev/null || true
   ln -sf "$APP_DIR/Shazify.app/Contents/MacOS/Shazify" "$BIN_DIR/shazify"
   say "installed: $APP_DIR/Shazify.app (GUI) + $BIN_DIR/shazify (CLI)"
 else

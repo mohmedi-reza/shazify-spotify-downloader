@@ -24,12 +24,12 @@ macOS · Windows · Linux &nbsp;·&nbsp; free & open source &nbsp;·&nbsp; GUI +
 
 | Platform | Asset |
 | --- | --- |
-| **macOS (Apple Silicon)** | [`Shazify-macOS.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
-| **macOS (Intel)** | [`Shazify-macOS-Intel.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
-| **Windows** | [`Shazify-Windows.exe`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
-| **Linux** | [`Shazify-Linux`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
+| **macOS (Apple Silicon)** | [`Shazify-macOS.pkg`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) — double-click to install |
+| **macOS (Intel)** | [`Shazify-macOS-Intel.pkg`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
+| **Windows** | [`Shazify-Setup.exe`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) — installer |
+| **Linux** | [`Shazify-Linux`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) (portable binary) |
 
-FFmpeg is bundled. No separate install.
+FFmpeg is bundled. macOS installs into Applications; Windows into Program Files.
 
 **Homebrew (macOS)**
 
@@ -76,7 +76,7 @@ pip install pyinstaller && pyinstaller Shazify.spec   # → dist/
 
 ```bash
 sha256sum -c checksums.txt --ignore-missing
-gh attestation verify Shazify-Windows.exe --repo mohmedi-reza/shazify-spotify-downloader
+gh attestation verify Shazify-Setup.exe --repo mohmedi-reza/shazify-spotify-downloader
 ```
 
 Details: [SECURITY.md](SECURITY.md).

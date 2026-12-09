@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-09
+
+### Changed
+- **macOS and Windows ship as real installers.** Releases publish `Shazify-macOS.pkg` / `Shazify-macOS-Intel.pkg` (Installer.app → `/Applications`) and `Shazify-Setup.exe` (NSIS → Program Files, Start Menu, desktop shortcut, Add/Remove Programs). The portable `Shazify-Windows-CLI.exe` remains for terminal-only installs; Linux stays a single binary.
+- **Homebrew cask + curl/iwr installers** now consume the `.pkg` / Setup assets.
+
 ## [2.11.0] - 2026-12-09
 
 ### Added
@@ -563,7 +569,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.0...HEAD
+[2.12.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.8.0...v2.9.0

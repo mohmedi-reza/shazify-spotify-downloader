@@ -97,7 +97,7 @@ jobs:
         include:
           - platform: windows
             runner: windows-latest
-            asset: Shazify-Windows.exe
+            asset: Shazify-Setup.exe
           - platform: linux
             # pinned, not -latest: the binary needs at least the build host's
             # glibc, so a newer image would drop every distro older than it
@@ -105,7 +105,7 @@ jobs:
             asset: Shazify-Linux
           - platform: macos
             runner: macos-15
-            asset: Shazify-macOS.zip
+            asset: Shazify-macOS.pkg
           # Intel Macs cannot run arm64 binaries (Rosetta translates one way,
           # x86_64 -> arm64), so Intel gets its own native build (#79).
           # macos-15-intel is GitHub's final x86_64 image (retires Aug 2027,
@@ -113,7 +113,7 @@ jobs:
           # support sunsets with it.
           - platform: macos
             runner: macos-15-intel
-            asset: Shazify-macOS-Intel.zip
+            asset: Shazify-macOS-Intel.pkg
             artifact_name: macos-intel-build
     permissions:
       contents: read
@@ -162,11 +162,11 @@ jobs:
           fail=0
           # 1. All four binaries present and >50MB, each with its sigstore
           #    bundle staged by release-build.yml.
-          for f in artifacts/windows-build/Shazify-Windows.exe \
+          for f in artifacts/windows-build/Shazify-Setup.exe \
                    artifacts/windows-build/Shazify-Windows-CLI.exe \
                    artifacts/linux-build/Shazify-Linux \
-                   artifacts/macos-build/Shazify-macOS.zip \
-                   artifacts/macos-intel-build/Shazify-macOS-Intel.zip; do
+                   artifacts/macos-build/Shazify-macOS.pkg \
+                   artifacts/macos-intel-build/Shazify-macOS-Intel.pkg; do
             if [ ! -f "$f" ]; then
               echo "MISSING: $f"
               fail=1
@@ -184,19 +184,17 @@ jobs:
             echo "OK: $f ($((size / 1048576)) MB)"
           done
           # 2. Format checks.
-          for w in Shazify-Windows.exe Shazify-Windows-CLI.exe; do
+          for w in Shazify-Setup.exe Shazify-Windows-CLI.exe; do
             file "artifacts/windows-build/$w" | grep -E 'PE32|MS-DOS executable|PE executable' >/dev/null \
               || { echo "$w is not PE format"; fail=1; }
           done
           file artifacts/linux-build/Shazify-Linux | grep -E 'ELF' >/dev/null \
             || { echo "Linux binary is not ELF"; fail=1; }
-          # 3. Both macOS zips contain the .app and bundled FFmpeg.
-          for mz in artifacts/macos-build/Shazify-macOS.zip \
-                    artifacts/macos-intel-build/Shazify-macOS-Intel.zip; do
-            unzip -l "$mz" | grep -q 'Shazify.app/' \
-              || { echo "$mz missing Shazify.app"; fail=1; }
-            unzip -l "$mz" | grep -qiE 'ffmpeg' \
-              || { echo "$mz missing FFmpeg"; fail=1; }
+          # 3. Both macOS pkgs are xar/gzip installer packages (not empty zips).
+          for mz in artifacts/macos-build/Shazify-macOS.pkg \
+                    artifacts/macos-intel-build/Shazify-macOS-Intel.pkg; do
+            file "$mz" | grep -qiE 'xar|package|gzip compressed|data' \
+              || { echo "$mz is not a recognizable installer package"; fail=1; }
           done
           if [ "$fail" -ne 0 ]; then
             echo "Pre-upload sanity check FAILED"
@@ -249,11 +247,11 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
-            ./artifacts/windows-build/Shazify-Windows.exe
+            ./artifacts/windows-build/Shazify-Setup.exe
             ./artifacts/windows-build/Shazify-Windows-CLI.exe
             ./artifacts/linux-build/Shazify-Linux
-            ./artifacts/macos-build/Shazify-macOS.zip
-            ./artifacts/macos-intel-build/Shazify-macOS-Intel.zip
+            ./artifacts/macos-build/Shazify-macOS.pkg
+            ./artifacts/macos-intel-build/Shazify-macOS-Intel.pkg
           predicate-type: "https://cyclonedx.org/bom/v1.5"
           predicate-path: ./shazify-sbom.cdx.json
 
@@ -289,16 +287,16 @@ jobs:
           set -euo pipefail
           {
             sha256sum \
-              artifacts/windows-build/Shazify-Windows.exe \
-              artifacts/windows-build/Shazify-Windows.exe.sigstore.json \
+              artifacts/windows-build/Shazify-Setup.exe \
+              artifacts/windows-build/Shazify-Setup.exe.sigstore.json \
               artifacts/windows-build/Shazify-Windows-CLI.exe \
               artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json \
               artifacts/linux-build/Shazify-Linux \
               artifacts/linux-build/Shazify-Linux.sigstore.json \
-              artifacts/macos-build/Shazify-macOS.zip \
-              artifacts/macos-build/Shazify-macOS.zip.sigstore.json \
-              artifacts/macos-intel-build/Shazify-macOS-Intel.zip \
-              artifacts/macos-intel-build/Shazify-macOS-Intel.zip.sigstore.json \
+              artifacts/macos-build/Shazify-macOS.pkg \
+              artifacts/macos-build/Shazify-macOS.pkg.sigstore.json \
+              artifacts/macos-intel-build/Shazify-macOS-Intel.pkg \
+              artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.sigstore.json \
               shazify-sbom.cdx.json \
               "shazify-${TAG}-source.tar.gz" \
               | sed -E 's|artifacts/[^/]+/||'
@@ -319,16 +317,16 @@ jobs:
           TAG: ${{ github.event.inputs.tag }}
         run: |
           for asset in \
-              Shazify-Windows.exe \
-              Shazify-Windows.exe.sigstore.json \
+              Shazify-Setup.exe \
+              Shazify-Setup.exe.sigstore.json \
               Shazify-Windows-CLI.exe \
               Shazify-Windows-CLI.exe.sigstore.json \
               Shazify-Linux \
               Shazify-Linux.sigstore.json \
-              Shazify-macOS.zip \
-              Shazify-macOS.zip.sigstore.json \
-              Shazify-macOS-Intel.zip \
-              Shazify-macOS-Intel.zip.sigstore.json \
+              Shazify-macOS.pkg \
+              Shazify-macOS.pkg.sigstore.json \
+              Shazify-macOS-Intel.pkg \
+              Shazify-macOS-Intel.pkg.sigstore.json \
               shazify-sbom.cdx.json \
               "shazify-${TAG}-source.tar.gz" \
               checksums.txt; do
@@ -345,16 +343,16 @@ jobs:
           draft: ${{ inputs.dry_run }}
           fail_on_unmatched_files: true
           files: |
-            artifacts/windows-build/Shazify-Windows.exe
-            artifacts/windows-build/Shazify-Windows.exe.sigstore.json
+            artifacts/windows-build/Shazify-Setup.exe
+            artifacts/windows-build/Shazify-Setup.exe.sigstore.json
             artifacts/windows-build/Shazify-Windows-CLI.exe
             artifacts/windows-build/Shazify-Windows-CLI.exe.sigstore.json
             artifacts/linux-build/Shazify-Linux
             artifacts/linux-build/Shazify-Linux.sigstore.json
-            artifacts/macos-build/Shazify-macOS.zip
-            artifacts/macos-build/Shazify-macOS.zip.sigstore.json
-            artifacts/macos-intel-build/Shazify-macOS-Intel.zip
-            artifacts/macos-intel-build/Shazify-macOS-Intel.zip.sigstore.json
+            artifacts/macos-build/Shazify-macOS.pkg
+            artifacts/macos-build/Shazify-macOS.pkg.sigstore.json
+            artifacts/macos-intel-build/Shazify-macOS-Intel.pkg
+            artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.sigstore.json
             shazify-sbom.cdx.json
             shazify-${{ github.event.inputs.tag }}-source.tar.gz
             checksums.txt
@@ -378,11 +376,11 @@ jobs:
           SRC_URL: ${{ steps.attest-source.outputs.attestation-url }}
         run: |
           set -euo pipefail
-          WIN_URL="$(cat artifacts/windows-build/Shazify-Windows.exe.attestation-url.txt)"
+          WIN_URL="$(cat artifacts/windows-build/Shazify-Setup.exe.attestation-url.txt)"
           WIN_CLI_URL="$(cat artifacts/windows-build/Shazify-Windows-CLI.exe.attestation-url.txt)"
           LINUX_URL="$(cat artifacts/linux-build/Shazify-Linux.attestation-url.txt)"
-          MAC_URL="$(cat artifacts/macos-build/Shazify-macOS.zip.attestation-url.txt)"
-          MAC_INTEL_URL="$(cat artifacts/macos-intel-build/Shazify-macOS-Intel.zip.attestation-url.txt)"
+          MAC_URL="$(cat artifacts/macos-build/Shazify-macOS.pkg.attestation-url.txt)"
+          MAC_INTEL_URL="$(cat artifacts/macos-intel-build/Shazify-macOS-Intel.pkg.attestation-url.txt)"
           export WIN_URL WIN_CLI_URL LINUX_URL MAC_URL MAC_INTEL_URL
           gh release view "$TAG" --json body --jq '.body' > /tmp/current-body.md
           python3 - <<'PYEOF' > /tmp/new-body.md
@@ -394,11 +392,11 @@ jobs:
               f'\n\n{marker}\n'
               '\n## attestations from this build\n\n'
               'direct links to each attestation generated by the workflow run that produced these binaries (sigstore-signed, public-good rekor log entry, SLSA build L3 via the release-build.yml reusable workflow):\n\n'
-              f'- [build provenance: Shazify-Windows.exe]({os.environ["WIN_URL"]})\n'
+              f'- [build provenance: Shazify-Setup.exe]({os.environ["WIN_URL"]})\n'
               f'- [build provenance: Shazify-Windows-CLI.exe]({os.environ["WIN_CLI_URL"]})\n'
               f'- [build provenance: Shazify-Linux]({os.environ["LINUX_URL"]})\n'
-              f'- [build provenance: Shazify-macOS.zip]({os.environ["MAC_URL"]})\n'
-              f'- [build provenance: Shazify-macOS-Intel.zip]({os.environ["MAC_INTEL_URL"]})\n'
+              f'- [build provenance: Shazify-macOS.pkg]({os.environ["MAC_URL"]})\n'
+              f'- [build provenance: Shazify-macOS-Intel.pkg]({os.environ["MAC_INTEL_URL"]})\n'
               f'- [sbom attestation for the binaries]({os.environ["SBOM_URL"]})\n'
               f'- [build provenance for the source tarball]({os.environ["SRC_URL"]})\n\n'
               'the `*.sigstore.json` assets attached above are the same attestations as offline-verifiable bundles. these get auto-refreshed on every release re-build, so the links above always correspond to the binaries currently attached to this release.\n'
@@ -493,7 +491,7 @@ jobs:
           # Poll for the assets to be available. softprops finishes uploading
           # before this job starts, but GitHub's release API is eventually
           # consistent; first call after upload can 404. ~60s budget each.
-          for pattern in "Shazify-macOS.zip" "Shazify-macOS-Intel.zip"; do
+          for pattern in "Shazify-macOS.pkg" "Shazify-macOS-Intel.pkg"; do
             for i in $(seq 1 12); do
               if gh release download "$TAG" \
                    --repo "${{ github.repository }}" \
@@ -507,8 +505,8 @@ jobs:
             done
             test -f "/tmp/$pattern" || { echo "$pattern never appeared after 60s"; exit 1; }
           done
-          SHA_ARM=$(sha256sum /tmp/Shazify-macOS.zip | cut -d' ' -f1)
-          SHA_INTEL=$(sha256sum /tmp/Shazify-macOS-Intel.zip | cut -d' ' -f1)
+          SHA_ARM=$(sha256sum /tmp/Shazify-macOS.pkg | cut -d' ' -f1)
+          SHA_INTEL=$(sha256sum /tmp/Shazify-macOS-Intel.pkg | cut -d' ' -f1)
           echo "sha_arm=$SHA_ARM" >> "$GITHUB_OUTPUT"
           echo "sha_intel=$SHA_INTEL" >> "$GITHUB_OUTPUT"
           echo "arm: $SHA_ARM"

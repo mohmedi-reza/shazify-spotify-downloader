@@ -65,7 +65,7 @@ on:
         type: string
         default: ""
       asset:
-        description: "Final asset filename (e.g. Shazify-Windows.exe)"
+        description: "Final asset filename (e.g. Shazify-Setup.exe)"
         required: true
         type: string
 
@@ -311,13 +311,35 @@ jobs:
           # so `shazify <cmd>` in a terminal actually prints. Only this asset is
           # Windows-specific; macOS/Linux have no subsystem split.
           CLI_ASSET: Shazify-Windows-CLI.exe
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p out
-          mv dist/Shazify.exe "out/${ASSET}"
-          mv dist/shazify-cli.exe "out/${CLI_ASSET}"
-          # A real PyInstaller build with FFmpeg + PyQt6 is >100MB; anything
-          # under 50MB is a corrupt build that would just generate user reports.
+          # Keep the raw GUI + CLI binaries in dist/ for the NSIS packager.
+          test -f dist/Shazify.exe
+          test -f dist/shazify-cli.exe
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          choco install nsis -y --no-progress
+          # Refresh PATH so makensis is visible in this bash step.
+          export PATH="/c/Program Files (x86)/NSIS:/c/Program Files/NSIS:$PATH"
+          command -v makensis >/dev/null || {
+            echo "makensis not found after NSIS install" >&2
+            exit 1
+          }
+          # Absolute Windows paths for NSIS File/Icon defines.
+          SRC_WIN="$(cygpath -w "$PWD/dist")"
+          ICON_WIN="$(cygpath -w "$PWD/app.ico")"
+          OUT_WIN="$(cygpath -w "$PWD/out/${ASSET}")"
+          NSI_WIN="$(cygpath -w "$PWD/packaging/windows/shazify.nsi")"
+          makensis \
+            "/DVERSION=${VERSION}" \
+            "/DSOURCE_DIR=${SRC_WIN}" \
+            "/DICON=${ICON_WIN}" \
+            "/DOUTFILE=${OUT_WIN}" \
+            "$NSI_WIN"
+          cp dist/shazify-cli.exe "out/${CLI_ASSET}"
+          # Installer wraps two ~160MB binaries; under 50MB is corrupt.
           for a in "${ASSET}" "${CLI_ASSET}"; do
             size=$(stat -c %s "out/${a}" 2>/dev/null || stat -f %z "out/${a}")
             if [ "$size" -lt 52428800 ]; then
@@ -326,6 +348,8 @@ jobs:
             fi
             echo "${a} verified: $((size / 1048576)) MB"
           done
+          file "out/${ASSET}" | grep -E 'PE32|MS-DOS executable|PE executable' >/dev/null \
+            || { echo "${ASSET} is not PE format"; exit 1; }
 
       - name: Package + sanity-check (Linux)
         if: inputs.platform == 'linux'
@@ -347,14 +371,15 @@ jobs:
       - name: Sign, package + sanity-check (macOS)
         if: inputs.platform == 'macos'
         # Intact ad-hoc seal = "Open Anyway" instead of the dead-end
-        # "damaged" dialog. ditto (not zip -r) because zip dereferences Qt
-        # framework symlinks, which can break the seal we just verified.
+        # "damaged" dialog. Ship a real Installer .pkg so double-click installs
+        # into /Applications (zipped .app is no longer the primary asset).
         env:
           ASSET: ${{ inputs.asset }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           test -d dist/Shazify.app || { echo "Shazify.app missing"; exit 1; }
-          # Confirm bundled FFmpeg landed inside the .app before zipping. If
+          # Confirm bundled FFmpeg landed inside the .app before packaging. If
           # PyInstaller missed it the user would just get an "FFmpeg not found"
           # error at first download.
           find dist/Shazify.app -name "ffmpeg" -type f | head -1 | grep -q ffmpeg || {
@@ -382,7 +407,18 @@ jobs:
           kill "$APP_PID"
           echo "Boot smoke passed on $(uname -m)"
           mkdir -p out
-          ditto -c -k --keepParent dist/Shazify.app "out/${ASSET}"
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          chmod +x packaging/macos/build-pkg.sh packaging/macos/scripts/postinstall
+          packaging/macos/build-pkg.sh dist/Shazify.app "out/${ASSET}" "$VERSION"
+          # Payload sanity: expand-full extracts the cpio without installing.
+          EXPAND="$(mktemp -d)"
+          pkgutil --expand-full "out/${ASSET}" "$EXPAND"
+          find "$EXPAND" -name 'Shazify.app' -type d | head -1 | grep -q Shazify.app \
+            || { echo "${ASSET} missing Shazify.app payload"; exit 1; }
+          find "$EXPAND" -name 'ffmpeg' -type f | head -1 | grep -q ffmpeg \
+            || { echo "${ASSET} missing FFmpeg in payload"; exit 1; }
+          rm -rf "$EXPAND"
           size=$(stat -f %z "out/${ASSET}")
           if [ "$size" -lt 52428800 ]; then
             echo "${ASSET} is $((size / 1048576)) MB; expected >50MB. Build is corrupt." >&2

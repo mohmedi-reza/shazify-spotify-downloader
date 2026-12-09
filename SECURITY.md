@@ -13,8 +13,8 @@ We currently support the active development branch and the latest 2.x release li
 | Version | Supported |
 | ------: | :-------: |
 | main    | ✅        |
+| 2.12.0  | ✅        |
 | 2.11.0  | ✅        |
-| 2.10.0  | ✅        |
 | 2.9.0   | ❌        |
 | 2.8.0   | ❌        |
 | 2.7.0   | ❌        |
@@ -61,7 +61,7 @@ from a specific source commit, built by the workflow they can inspect.
 
 | Asset | What it is |
 | :--- | :--- |
-| `Shazify-Windows.exe` / `Shazify-Linux` / `Shazify-macOS.zip` / `Shazify-macOS-Intel.zip` | Platform binaries |
+| `Shazify-Setup.exe` / `Shazify-Linux` / `Shazify-macOS.pkg` / `Shazify-macOS-Intel.pkg` | Platform installers / binary |
 | `<binary>.sigstore.json` | Offline-verifiable sigstore attestation bundle for each binary |
 | `shazify-sbom.cdx.json` | CycloneDX SBOM describing the delivered artifacts |
 | `shazify-vX.Y.Z-source.tar.gz` | `git archive` of the source at the release commit |

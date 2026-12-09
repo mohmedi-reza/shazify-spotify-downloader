@@ -1,19 +1,16 @@
 # Shazify installer (Windows) - safe to pipe: iwr -useb <raw-url> | iex
 #
 # Design rules (AI agents drive this):
-#   - zero prompts, zero UAC: user-scope install dir + HKCU PATH only
-#   - the exe comes from GitHub release assets, SHA256-verified against the
-#     release's checksums.txt before anything is installed
-#   - idempotent: re-running replaces the previous install
+#   - downloads the NSIS setup from GitHub release assets
+#   - SHA256-verified against the release's checksums.txt before install
+#   - runs the setup silently (Program Files + Start Menu + desktop shortcut)
 $ErrorActionPreference = "Stop"
 
 $repo = "mohmedi-reza/shazify-spotify-downloader"
 $base = "https://github.com/$repo/releases/latest/download"
-$asset = "Shazify-Windows-CLI.exe"
-$destDir = Join-Path $env:LOCALAPPDATA "Shazify"
+$asset = "Shazify-Setup.exe"
 
 Write-Host "downloading $asset (latest release)..."
-New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 $tmp = Join-Path $env:TEMP "shazify-install-$PID"
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 try {
@@ -27,24 +24,16 @@ try {
     if ($actual -ne $expected) { throw "SHA256 mismatch for $asset (got $actual, want $expected)" }
     Write-Host "checksum verified"
 
-    # `shazify.exe` on PATH is the console build (same code as the GUI, console
-    # subsystem): `shazify <cmd>` prints in a terminal, no args opens the app.
-    Move-Item -Force (Join-Path $tmp $asset) (Join-Path $destDir "shazify.exe")
+    $setup = Join-Path $tmp $asset
+    Write-Host "running installer (UAC prompt may appear)..."
+    $p = Start-Process -FilePath $setup -ArgumentList "/S" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "installer exited with code $($p.ExitCode)" }
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
 
-# user-scope PATH (HKCU), no elevation; new shells pick it up automatically
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (($userPath -split ";") -notcontains $destDir) {
-    [Environment]::SetEnvironmentVariable("Path", "$userPath;$destDir", "User")
-    Write-Host "added $destDir to your user PATH (new shells only)"
-}
-if (($env:Path -split ";") -notcontains $destDir) {
-    $env:Path = "$env:Path;$destDir"
-}
-
 Write-Host ""
-Write-Host "installed: $destDir\shazify.exe"
-Write-Host "try: shazify --help   (or: shazify download <url>)"
+Write-Host "installed: Shazify (Start Menu + Desktop)"
+Write-Host "CLI binary: C:\Program Files\Shazify\shazify.exe"
+Write-Host "try: & 'C:\Program Files\Shazify\shazify.exe' --help"
