@@ -98,3 +98,7 @@ web-app/node_modules/
 localprod/
 ffmpeg/
 ffmpeg-cache/
+
+# accidental local dumps at repo root
+/F*.PNG
+/*.PNG

@@ -1,84 +1,44 @@
 <div align="center">
 
-<img src="./readmeAssets/social-preview.png" alt="Shazify Spotify Playlist Downloader: download Spotify playlists, albums, and tracks to local MP3s with artwork and tags" width="860" />
+<img src="./readmeAssets/social-preview.png" alt="Shazify" width="860" />
+
+# Shazify
+
+**Download Spotify playlists, albums, and tracks to local files — with cover art and tags.**
+
+macOS · Windows · Linux &nbsp;·&nbsp; free & open source &nbsp;·&nbsp; GUI + CLI
 
 <p>
-  <img src="./readmeAssets/shazify-mark-readme.png" alt="Shazify mark" width="56" height="56" />
+  <a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest"><img alt="Download" src="https://img.shields.io/github/v/release/mohmedi-reza/shazify-spotify-downloader?style=flat-square&label=download&color=f5f5f7&labelColor=0a0a0a"></a>
+  <a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/mohmedi-reza/shazify-spotify-downloader/total?style=flat-square&label=downloads&color=a1a1a6&labelColor=0a0a0a"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Custom-7c7c80?style=flat-square&labelColor=0a0a0a"></a>
 </p>
 
-<h1>Shazify &middot; Spotify Playlist Downloader</h1>
-
-<p><strong>Download Spotify playlists, albums, and tracks to local MP3s with embedded artwork and tags.</strong><br/>
-Free, open source, cross-platform. Point-and-click desktop app with a built-in headless CLI. No account, no subscription.</p>
-
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=download&color=22C55E&labelColor=0a0a0a"></a>
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/mohmedi-reza/shazify-spotify-downloader/total?style=flat-square&label=downloads&color=1DB954&labelColor=0a0a0a"></a>
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mohmedi-reza/shazify-spotify-downloader?style=flat-square&logo=github&label=stars&color=E5E7EB&labelColor=0a0a0a"></a>
-<img alt="Runs on macOS, Windows, and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Windows%20%7C%20Linux-111827?style=flat-square&labelColor=0a0a0a">
-<a href="https://github.com/mohmedi-reza/shazify-spotify-downloader/actions/workflows/tests.yml"><img alt="Tests status" src="https://img.shields.io/github/actions/workflow/status/mohmedi-reza/shazify-spotify-downloader/tests.yml?branch=main&style=flat-square&logo=githubactions&logoColor=white&label=tests&color=22C55E&labelColor=0a0a0a"></a>
-<a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Custom-22C55E?style=flat-square&labelColor=0a0a0a"></a>
-
-<br/><br/>
-
-<strong><a href="#download">Download</a> &nbsp;&middot;&nbsp; <a href="#features">Features</a> &nbsp;&middot;&nbsp; <a href="#how-to-use">How to use</a> &nbsp;&middot;&nbsp; <a href="#build-from-source">Build from source</a> &nbsp;&middot;&nbsp; <a href="#legal-disclaimer">Disclaimer</a></strong>
+<img src="./readmeAssets/app-window.png" alt="Shazify glass desktop UI" width="860" />
 
 </div>
 
-> [!CAUTION]
-> **Educational / student portfolio project.** Shazify is a technical demonstration, not a piracy tool. Use it only for content you own or are permitted to download, and only where doing so is legal in your jurisdiction. See the [full legal disclaimer](#legal-disclaimer) and [DISCLAIMER.md](DISCLAIMER.md).
-
----
-
-## What is Shazify?
-
-**Shazify** (formerly Sunnify) **is a free, open-source Spotify playlist downloader for macOS, Windows, and Linux.** Paste any Spotify playlist, album, or track link and Shazify saves it as local audio files (MP3, M4A, FLAC, Opus, or WAV) with the cover art, title, artist, album, year, and track number written straight into the file's tags. No Spotify account, no API keys, no separate FFmpeg install, and nothing that requires a terminal unless you want one.
-
-It is a desktop GUI built with Python and PyQt6, and every binary doubles as a headless [CLI](docs/CLI.md) for scripts, servers, and AI agents. Metadata is read from Spotify's public pages and audio is sourced and transcoded locally, so everything runs on your own machine. The one optional exception is lyrics (off by default), which are looked up on [LRCLIB](https://lrclib.net).
-
-<div align="center">
-<img src="./readmeAssets/app-window.png" alt="Shazify desktop UI: dark glass main window with queue, Download button, and the preview panel showing the track title and artist" width="760" />
-</div>
-
----
+> Educational project. Use only for content you own or are allowed to download. See [DISCLAIMER.md](DISCLAIMER.md).
 
 ## Download
 
-| Platform | Get it | Notes |
-| :--- | :--- | :--- |
-| **macOS (Apple Silicon)** | [`Shazify-macOS.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) or Homebrew (below) | M-series Macs, macOS 13+ |
-| **macOS (Intel)** | [`Shazify-macOS-Intel.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) or Homebrew (below) | Intel Macs, macOS 13+ |
-| **Windows** | [`Shazify-Windows.exe`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) | Run directly, no install |
-| **Linux** | [`Shazify-Linux`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) | `chmod +x Shazify-Linux` then run |
-| **CLI (all platforms)** | Ships inside every binary above ([CLI reference](docs/CLI.md)) | [One-liners below](#command-line-headless) put `shazify` on your PATH |
+| Platform | Asset |
+| --- | --- |
+| **macOS (Apple Silicon)** | [`Shazify-macOS.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
+| **macOS (Intel)** | [`Shazify-macOS-Intel.zip`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
+| **Windows** | [`Shazify-Windows.exe`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
+| **Linux** | [`Shazify-Linux`](https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/latest) |
 
-Homebrew picks the right architecture automatically. Intel builds ride GitHub's final x86_64 runner image ([`macos-15-intel`](https://github.com/actions/runner-images/issues/13045), supported until August 2027), covering Intel Macs through the rest of their supported life.
+FFmpeg is bundled. No separate install.
 
-FFmpeg is bundled inside every prebuilt app, so there is nothing else to install.
-
-### Homebrew (macOS)
+**Homebrew (macOS)**
 
 ```bash
 brew tap mohmedi-reza/shazify https://github.com/mohmedi-reza/shazify-spotify-downloader
 brew install --cask mohmedi-reza/shazify/shazify
 ```
 
-The cask verifies the download's checksum and clears macOS quarantine for you, so the app opens normally on first launch. It also puts the `shazify` command on your PATH.
-
-Use the full `mohmedi-reza/shazify/shazify` name as written. Homebrew only loads casks from third-party taps that you name explicitly, and naming it once is what lets a plain `brew upgrade` keep Shazify current afterwards.
-
-If `brew upgrade` ever stops finding new versions, remove and re-add it: `brew uninstall --cask shazify && brew untap mohmedi-reza/shazify`, then run the two commands above again. Your settings and downloaded music are untouched.
-
-### Command line (headless)
-
-Every Shazify binary doubles as a headless CLI: same engine, same settings, no window. On a Linux server or in a container it runs as downloaded, with no display libraries to install.
-
-```bash
-shazify download "https://open.spotify.com/playlist/..."   # or album/track
-shazify info "<url>" --json                                # metadata only
-shazify doctor                                             # self-check
-```
-
-Each one-liner below is a complete install: it fetches the latest release (the app and CLI are one binary) and puts the `shazify` command on your PATH. No admin rights, checksum-verified, and identical to the commands in the [CLI reference](docs/CLI.md), so run them from either page. Already downloaded the app? You already have the CLI; the one-liner just adds the `shazify` command name to your terminal.
+**CLI one-liners** — [docs/CLI.md](docs/CLI.md)
 
 ```bash
 # macOS / Linux
@@ -90,193 +50,43 @@ curl -fsSL https://raw.githubusercontent.com/mohmedi-reza/shazify-spotify-downlo
 iwr -useb https://raw.githubusercontent.com/mohmedi-reza/shazify-spotify-downloader/main/scripts/install.ps1 | iex
 ```
 
-Full reference (commands, flags, NDJSON output for scripts and AI agents, exit codes) in [docs/CLI.md](docs/CLI.md).
+## What you get
 
-<details>
-<summary><strong>macOS: opening the app from a direct download</strong></summary>
+- Paste a Spotify track, album, or playlist link — MP3 / M4A / FLAC / Opus / WAV with tags & cover
+- Auto-download what’s playing in Spotify (macOS Automation · Windows SMTC)
+- Local library: Downloads, custom folders, playlists, Liked Songs
+- Global hotkeys · resume last track · lean release builds (no Chromium bloat)
 
-The app is ad-hoc signed but not notarized (notarization needs a paid Apple Developer account; this is an unfunded student project). The Homebrew install above is friction-free. For a direct `.zip` download from the Releases page, remove the quarantine flag once:
+## Quick start (from source)
 
-```bash
-xattr -r -d com.apple.quarantine /Applications/Shazify.app
-```
-
-Or use Gatekeeper's flow: double-click once, then **System Settings → Privacy & Security → Open Anyway** (macOS Sequoia and later removed the old right-click-Open shortcut).
-
-</details>
-
----
-
-## Features
-
-- **Playlists, albums, and single tracks.** Paste a normal link, an `intl-xx` locale link, or a `spotify:` URI copied from the desktop app. Each playlist or album downloads into its own folder.
-- **Five audio formats.** MP3, M4A, Opus (lossy at 128 / 192 / 256 / 320 kbps) and FLAC / WAV (lossless conversion of the source, see [Audio quality](#audio-quality)). Your choice is remembered between sessions.
-- **Optional lyrics.** Turn on **Embed lyrics** in Settings (or pass `--lyrics` on the CLI) and each song's lyrics are looked up on [LRCLIB](https://lrclib.net) and written into the file's tags, in every format. Off by default, because the artist and title are sent to that service. A song only gets lyrics when its title and artist match closely, so a different song's text never lands in your file. Lyrics are copyrighted text: Shazify does not host or redistribute them, and what you embed is for your own use, under the same terms as the rest of the [disclaimer](DISCLAIMER.md).
-- **Real metadata, written correctly.** Title, artist(s), album, year, and track number are embedded for every format, Opus and WAV included, with the front cover art baked in. MP3 tags are written for maximum player compatibility, so artwork and tags show up everywhere, including older car head-units, stock Android, and Windows Media Player.
-- **Per-track cover art.** Each song gets its own artwork at the largest size Spotify offers (640 px), not one shared playlist cover.
-- **Parallel downloads.** Multiple songs download at once, so a playlist finishes much faster, with a cooperative Stop that takes effect immediately.
-- **Resume large playlists.** A per-folder manifest records what already landed, so a playlist throttled by rate limits finishes across multiple sessions instead of starting over.
-- **Filenames your way.** `Song - Artist`, `Artist - Song`, or just `Song` (the artist stays in the tags), with optional `01.` track-number prefixes so folders sort in playlist order. A live preview in Settings shows the result as you toggle.
-- **Unicode-safe filenames.** Accented, CJK, and Cyrillic titles are preserved; only characters your filesystem actually rejects are stripped.
-- **Accurate audio matching.** Shazify matches on title, artist, and duration rather than grabbing the first search hit, and turns away other cuts of the same song (covers, live takes, instrumentals, sped-up and 8D edits), so you get the recording you asked for. When the best match is blocked in your country or has been removed, it moves on to the next upload that passes the same checks.
-- **Bundled FFmpeg, no account.** Everything needed ships inside the app, and nothing asks you to log in.
-- **A way through YouTube's bot check.** If YouTube refuses your network, Shazify says so plainly and offers **Open Settings…** so you can enable YouTube cookies from a signed-in browser (or a cookies.txt). Shazify only reads cookies, never changes them. See [YouTube cookies](docs/CLI.md#youtube-cookies).
-- **Headless CLI built in.** `shazify download <url>` scripts every feature of the app: machine-readable output, meaningful exit codes, resume, and a `doctor` self-check. Made for terminals, cron jobs, and AI agents. See [docs/CLI.md](docs/CLI.md).
-- **Sized for your screen and your eyes.** A Window size setting from 75% to 200% scales the whole window, text and buttons included, on top of your system's display scaling. Sizes that would not fit the screen are greyed out.
-
-<div align="center">
-<img src="./readmeAssets/app-settings.png" alt="Shazify settings: preview and auto-download, download folder, audio format and quality, filename style, sample rate and matching" width="440" />
-</div>
-
----
-
-## How to use
-
-1. **Copy a Spotify link** for a playlist, album, or track (the Share menu, or copy the URL from your browser).
-2. **Paste it** into Shazify.
-3. **Pick a format and quality** in Settings, and choose where files should go (defaults to your Music folder).
-4. **Download.** Watch per-track progress; press Stop anytime.
-5. **Queue more.** While a download runs, paste another link and press Enter to queue it; several links pasted at once queue together, and Stop clears the queue.
-
-Your downloads land in a folder named after the playlist or album, tagged and ready for any music library.
-
----
-
-## Build from source
-
-Requires **Python 3.11+**. FFmpeg must be available (bundled in the prebuilt apps; otherwise install via Homebrew, your package manager, or PATH).
+Python **3.11+**.
 
 ```bash
 git clone https://github.com/mohmedi-reza/shazify-spotify-downloader.git
 cd shazify-spotify-downloader
 pip install -r req.txt
-python Spotify_Downloader.py
+python Spotify_Downloader.py --show
 ```
 
-To produce a standalone app with [PyInstaller](https://pyinstaller.org/):
-
 ```bash
-pip install pyinstaller
-pyinstaller Shazify.spec     # output in dist/
+pip install pyinstaller && pyinstaller Shazify.spec   # → dist/
 ```
 
----
-
-## Verify your download
-
-Every release since 2.0.8 ships a verifiable supply-chain trail. Each binary carries **SLSA Build Level 3 provenance** binding it to the exact source commit and the isolated builder workflow, plus a CycloneDX SBOM and offline Sigstore bundles, all logged to the public Rekor transparency log.
+## Verify a release
 
 ```bash
-# plain checksums, no extra tooling
 sha256sum -c checksums.txt --ignore-missing
-
-# cryptographic provenance (GitHub CLI)
-gh attestation verify Shazify-Linux --repo mohmedi-reza/shazify-spotify-downloader
+gh attestation verify Shazify-Windows.exe --repo mohmedi-reza/shazify-spotify-downloader
 ```
 
-Full details and the threat model are in [SECURITY.md](SECURITY.md#release-integrity).
-
----
+Details: [SECURITY.md](SECURITY.md).
 
 ## How it works
 
-Shazify reads track metadata from Spotify's public embed pages (no authentication), finds the matching audio via a YouTube search through [yt-dlp](https://github.com/yt-dlp/yt-dlp), transcodes it to your chosen format with the bundled FFmpeg, and writes the tags and cover art with [Mutagen](https://mutagen.readthedocs.io/). If you turn on lyrics, it also looks each song up on [LRCLIB](https://lrclib.net). It is a pure-Python core wrapped in a PyQt6 interface, packaged per-platform with PyInstaller.
+Metadata from Spotify’s public pages → matching audio via [yt-dlp](https://github.com/yt-dlp/yt-dlp) → FFmpeg + [Mutagen](https://mutagen.readthedocs.io/) for format, tags, and art. Optional lyrics via [LRCLIB](https://lrclib.net) (off by default).
 
----
+## Support
 
-## Troubleshooting
+Issues & PRs welcome — [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md).
 
-These come up again and again. Each one links the issue where it was investigated in full.
-
-### Audio quality
-
-Every format is encoded from YouTube's best audio stream for the track: about 128 kbps AAC or Opus, with an encoder cutoff near 20 kHz. Your format and bitrate pick the conversion, not the source. A 320 kbps MP3 keeps as much of that stream as MP3 can, and FLAC or WAV keep all of it with nothing further lost, but no setting adds detail the stream never had. So a spectrogram (Spek) showing nothing above roughly 20 kHz, or Fakin' the Funk calling the file a transcode, is reading the source correctly. Sample rate is a separate setting: YouTube serves 48 kHz, and Settings can convert to 44.1 kHz. See [#93](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/93), [#116](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/116).
-
-### A different song was downloaded
-
-A YouTube result is only accepted when its title matches the Spotify track, the artist appears in the title or is the channel that uploaded it, its length is within 30 seconds, and it does not name another cut of the song (a cover, live take, instrumental, remix, sped-up or 8D edit) unless the Spotify title does too; otherwise the track is skipped rather than guessed. Single tracks go through the same checks as playlists. **Use closest result if no match** in Settings trades that for coverage by falling back to the closest length, which is where covers and remixes get in. A re-upload of the same recording with a voice tag over it can't be told apart by its metadata. If a song still comes down wrong with that setting off, open an issue with its Spotify link. See [#45](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/45), [#52](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/52), [#93](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/93).
-
-### Some tracks failed
-
-The counter shows how many failed, and `shazify.log` (Settings, **Open logs folder**) names each one with the reason. Paste the same link into the same folder to retry: tracks already on disk are skipped. See [#113](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/113).
-
-### Every track fails
-
-YouTube keeps changing what it accepts, and an older copy of the engine underneath (yt-dlp) stops being able to answer. Update Shazify: every release ships the current engine, and the release pipeline refuses to build on a stale one. `shazify doctor` resolves a real YouTube stream the way a download does, so it tells you whether downloads work on this machine and whether a newer engine is out. From source, `pip install -U -r req.txt` does the same. See [#131](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/131).
-
-### YouTube is refusing this network
-
-YouTube sometimes asks a whole network to prove it isn't a bot and then refuses every download from it. Another network usually clears it; otherwise use [YouTube cookies](docs/CLI.md#youtube-cookies). See [#95](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/95), [#112](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/112).
-
-### Antivirus flags the Windows download
-
-A few engines flag executables built with PyInstaller by how they are packaged rather than what they do, and every release is a new file to them. Compare the file's SHA256 with `checksums.txt` on the release page and check its provenance (see [Verify your download](#verify-your-download)). See [#102](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/102), [#103](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/103).
-
-### A link says it's unavailable
-
-Spotify serves an error page for private, removed, and region-locked items, and for every link in countries where it doesn't operate. Shazify reports that instead of failing with a parser error. See [#94](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/94).
-
-### The window is too small to read, or too big for the screen
-
-Settings has a **Window size** control from 75% to 200%. It scales the whole window, text and buttons included, on top of your system's display scaling, so a 4K monitor at 100% and a small laptop at 175% both get a card that fits and reads. Sizes that would not fit the current screen are greyed out, and a change applies the next time Shazify opens (it offers to restart when nothing is downloading). If a size ever leaves the window larger than the screen, `shazify config --set ui_scale=100` from a terminal puts it back. See [#64](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/64), [#122](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/122).
-
-### Artist or discography links
-
-Not supported: Spotify's public pages only list an artist's top 10 tracks. Paste each album link, or add the albums to a public playlist and paste that. See [#90](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/90), [#114](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues/114).
-
----
-
-<a name="legal-disclaimer"></a>
-## Legal Disclaimer
-
-### This is a student portfolio project, not a piracy tool
-
-> **Shazify was built solely as an educational demonstration of software engineering.** It exists to showcase technical skills for academic and portfolio purposes. The developer does not condone, encourage, or support copyright infringement or piracy.
-
-It demonstrates desktop application and headless CLI development with Python and PyQt6, public-API integration and reverse engineering, multi-threaded architecture, and a hardened CI/CD release pipeline. It is provided free of charge as an open-source educational resource, not for commercial use.
-
-### Terms of use
-
-By downloading, installing, or using this software, you agree that:
-
-1. **Personal use only.** Use it for content you own, have purchased, or have explicit permission to download. Downloading copyrighted material without authorization may violate the law where you live.
-2. **You are responsible for compliance** with the laws of your country, state, or region. Some jurisdictions permit personal/backup downloads; others do not.
-3. **No warranty.** The software is provided "as is," without warranty of any kind.
-4. **Limitation of liability.** The developer is not liable for any damages or legal consequences arising from use or misuse. You assume all risk.
-5. **No endorsement of piracy.** This is a technical demonstration and must be used responsibly and legally.
-
-### Acceptable vs. not
-
-- ✅ Format-shifting music you have purchased elsewhere
-- ✅ Personal backups of content you own
-- ✅ Research into API design and audio processing, and learning software development
-- ❌ Distributing copyrighted content
-- ❌ Commercial use
-- ❌ Any use where such downloads are prohibited
-
-### DMCA & takedown requests
-
-If you are a rights holder and believe this project infringes your intellectual property, email `sunnypatel124555@gmail.com` with details and I will respond promptly. This project complies with all valid takedown requests.
-
-> **If you are looking for a tool to pirate music, this is not it.** Please support artists by purchasing their music or using authorized streaming services. Use this software responsibly and legally, or do not use it at all.
-
-See [DISCLAIMER.md](DISCLAIMER.md) for the complete legal terms.
-
----
-
-## Contributing
-
-Contributions, ideas, and bug reports are welcome.
-
-- Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md)
-- Open issues with clear repro steps and logs where possible
-- Keep PRs small and focused
-- Security reports: see [SECURITY.md](SECURITY.md)
-
----
-
-## Author
-
-Created and maintained by **Reza Mohmedi**. Questions or feedback: open an [issue](https://github.com/mohmedi-reza/shazify-spotify-downloader/issues) on GitHub.
-
-Licensed under a custom educational-use license. See [LICENSE](LICENSE).
+Made by **Reza Mohmedi**.
