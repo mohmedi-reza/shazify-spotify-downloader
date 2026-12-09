@@ -91,9 +91,8 @@ jobs:
   build:
     name: Build
     needs: validate
-    # macos-14 arm runners are less starved than macos-15; don't block the
-    # whole release if that one leg is cancelled while queued.
-    continue-on-error: ${{ matrix.runner == 'macos-14' }}
+    # Reusable workflow caller jobs cannot set continue-on-error; upload-release
+    # uses always()+result checks so a queued/cancelled arm leg won't block publish.
     strategy:
       fail-fast: false
       matrix:
