@@ -6,10 +6,10 @@
 cask "shazify" do
   arch intel: "-Intel"
 
-  version "2.9.0"
+  version "2.11.0"
   # both shas are recomputed and rewritten by the release workflow
-  sha256 arm:   "4fe83da5c021defdc34fa440d24fff0b849085bc36ec819349e3690240f3d16c",
-         intel: "24b6c966b86a14ca35f726f0634f3a752af62dca34f8a50b4883ed9da4757c28"
+  sha256 arm:   "e8b509d84aae1675336c09c2711461d396da0b5bc3b59d027705822c15ab62fd",
+         intel: "fd714eb93f3046a801daf43cbf714df8965e9bd27759fec7f3bbd5a936fdb2d3"
 
   url "https://github.com/mohmedi-reza/shazify-spotify-downloader/releases/download/v#{version}/Shazify-macOS#{arch}.zip"
   name "Shazify"
