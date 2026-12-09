@@ -2102,7 +2102,7 @@ class PreviewPanel(QFrame):
                 )
             else:
                 self._artist.setText(
-                    "Allow Accessibility / Automation so Shazify can follow playback."
+                    "Allow Automation for osascript → Spotify so Shazify can follow playback."
                 )
         elif state == "idle":
             self._title.setText("Spotify is open")
@@ -3951,7 +3951,7 @@ class SpotifyListenCard(QFrame):
                 )
             else:
                 self._hint.setText(
-                    "Allow Accessibility / Automation so Shazify can follow playback."
+                    "Allow Automation for osascript → Spotify so Shazify can follow playback."
                 )
             self._paint_idle_art()
         elif state == "idle":

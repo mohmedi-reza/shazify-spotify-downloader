@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.12.0"
+__version__ = "2.12.1"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
@@ -4382,7 +4382,7 @@ class PermissionsSetupDialog(QDialog):
                 ]
             )
             self._spotify_status.setText(
-                "Spotify Automation — turn on Shazify/osascript → Spotify, then OK"
+                "Spotify Automation — enable osascript (or bash) → Spotify, then OK"
             )
         except Exception as exc:
             self._spotify_status.setText(f"Spotify Automation — could not request ({exc})")
@@ -4633,8 +4633,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         dlg = PermissionsSetupDialog(self)
         dlg.exec()
         self._config["setup_completed"] = True
-        # Keep individual nudges from re-firing immediately after the wizard.
-        self._config["hotkey_accessibility_nudge_shown"] = True
+        # Do NOT burn hotkey_accessibility_nudge_shown here — Accessibility is
+        # optional in the wizard. If the user skipped it, the soft nudge can
+        # still fire later when global hotkeys fail to install.
         save_config(self._config)
         self._config = load_config()
 
@@ -6150,7 +6151,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 live = fresh
                 self._live_now_playing = fresh
         if not live or not live.get("url"):
-            self.set_status("Nothing playing in Spotify", "error")
+            err = ""
+            if isinstance(live, dict):
+                err = str(live.get("_error") or "")
+            title = (live or {}).get("title") if isinstance(live, dict) else ""
+            if err == "automation_denied":
+                self.set_status(
+                    "Allow Automation for osascript → Spotify in System Settings",
+                    "error",
+                )
+            elif title:
+                self.set_status(
+                    "Heard Spotify, but couldn’t resolve the track link yet",
+                    "error",
+                )
+            else:
+                self.set_status("Nothing playing in Spotify", "error")
             return
         if not self._download_path_set:
             self.statusMsg.setText("Select download location...")
@@ -6198,11 +6214,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             url, title, artist = result[0], result[1], result[2]
             cover = result[3] if len(result) > 3 else ""
             result = {"url": url, "title": title, "artist": artist, "cover": cover}
+        if not isinstance(result, dict):
+            self.set_status("Nothing playing in Spotify", "error")
+            self.restore_from_tray()
+            return
+        err = str(result.get("_error") or "")
+        url = (result.get("url") or "").strip()
+        title = result.get("title", "") or ""
+        artist = result.get("artist", "") or ""
+        cover = result.get("cover", "") or ""
+        if err == "automation_denied" or not url:
+            if err == "automation_denied":
+                self.set_status(
+                    "Allow Automation for osascript → Spotify in System Settings",
+                    "error",
+                )
+            elif title:
+                self.set_status(
+                    "Heard Spotify, but couldn’t resolve the track link yet",
+                    "error",
+                )
+            else:
+                self.set_status("Nothing playing in Spotify", "error")
+            self.restore_from_tray()
+            return
         self._live_now_playing = result
-        url = result["url"]
-        title = result.get("title", "")
-        artist = result.get("artist", "")
-        cover = result.get("cover", "")
         added = self.add_queue_item(url, title=title, artist=artist, cover_url=cover)
         label = f"{title} — {artist}" if title and artist else (title or url)
         self.restore_from_tray()
@@ -9660,11 +9696,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         menu = QMenu()
         show_action = QAction(f"Open {APP_NAME}", self)
         show_action.triggered.connect(self.restore_from_tray)
+        download_action = QAction("Download now playing", self)
+        download_action.triggered.connect(self._download_now_playing)
+        add_action = QAction("Add now playing", self)
+        add_action.triggered.connect(self._add_now_playing_to_queue)
         hide_action = QAction("Hide window", self)
         hide_action.triggered.connect(self.hide_to_tray)
         quit_action = QAction(f"Quit {APP_NAME}", self)
         quit_action.triggered.connect(self.exitprogram)
         menu.addAction(show_action)
+        menu.addAction(download_action)
+        menu.addAction(add_action)
         menu.addAction(hide_action)
         menu.addSeparator()
         menu.addAction(quit_action)

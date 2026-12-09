@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.1] - 2026-12-09
+
+### Fixed
+- **Windows tray** now mirrors macOS: Download now playing / Add now playing when the window is hidden.
+- **macOS Accessibility nudge** is no longer burned by finishing the first-run wizard if Accessibility was skipped.
+- **Add / Download now-playing** handle Automation denial and unresolved Spotify links without crashing or queuing empty URLs; status copy points at Automation (`osascript` → Spotify), not Accessibility.
+
+### Notes
+- Ships the same macOS `.pkg` / Windows `Setup.exe` installers introduced for 2.12.0 (that tag never published binaries).
+
 ## [2.12.0] - 2026-12-09
 
 ### Changed
@@ -569,7 +579,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.0...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...HEAD
+[2.12.1]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.0...v2.12.1
 [2.12.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.9.0...v2.10.0
