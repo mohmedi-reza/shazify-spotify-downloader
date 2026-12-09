@@ -21,6 +21,7 @@ import collections
 import concurrent.futures
 import contextlib
 import faulthandler
+import hashlib
 import io
 import json
 import logging
@@ -33,7 +34,10 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import webbrowser
+import zipfile
+from collections import OrderedDict
 from logging.handlers import RotatingFileHandler
 
 import requests
@@ -41,6 +45,7 @@ from mutagen.easyid3 import EasyID3
 from mutagen.id3 import APIC, ID3, USLT
 from PyQt6.QtCore import (
     QFileSystemWatcher,
+    QSize,
     Qt,
     QThread,
     QTimer,
@@ -86,7 +91,7 @@ try:
         QVBoxLayout,
     )
 
-    from shazify_ui import PreviewPanel, QueueRow, StatusBanner
+    from shazify_ui import HistoryRow, PlaylistRow, PreviewPanel, QueueRow, StatusBanner
     from Template import Ui_MainWindow
 except ImportError as _gui_error:
     GUI_IMPORT_ERROR: ImportError | None = _gui_error
@@ -566,10 +571,12 @@ SUPPORTED_QUALITIES = ("128", "192", "256", "320")
 SUPPORTED_SAMPLE_RATES = ("auto", "44100", "48000")
 # whole-window scale in percent, on top of the system's own display scaling
 SUPPORTED_UI_SCALES = ("75", "90", "100", "125", "150", "175", "200")
-# the frameless card is a fixed composition; this is its size in logical pixels
-WINDOW_W, WINDOW_H = 400, 680
-# Side preview drawer width beyond the main card (OPEN_WIDTH - TUCK)
-PREVIEW_EXTRA_W = 287
+# Unified card (preview left + list right). Window is freely resizable.
+# Match Template glass shell (sidebar · content · preview · player).
+WINDOW_W, WINDOW_H = 1220, 760
+WINDOW_MIN_W, WINDOW_MIN_H = 980, 600
+# Kept for older call sites that still reason about preview width.
+PREVIEW_EXTRA_W = 280
 
 
 class _Setting:
@@ -934,6 +941,121 @@ def _history_path() -> str:
     return os.path.join(_config_dir(), "history.json")
 
 
+def _playlists_path() -> str:
+    return os.path.join(_config_dir(), "playlists.json")
+
+
+def _covers_dir() -> str:
+    path = os.path.join(_config_dir(), "covers")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+class CoverCache:
+    """Memory + disk cover art cache under Application Support/Shazify/covers."""
+
+    def __init__(self, root: str | None = None, mem_limit: int = 160):
+        self.root = root or _covers_dir()
+        os.makedirs(self.root, exist_ok=True)
+        self._mem: OrderedDict[str, object] = OrderedDict()
+        self._mem_limit = max(32, int(mem_limit))
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def key_for_url(url: str) -> str:
+        return "u_" + hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def key_for_path(path: str) -> str:
+        abs_path = os.path.abspath((path or "").strip())
+        return "f_" + hashlib.sha1(abs_path.encode("utf-8")).hexdigest()
+
+    def disk_path(self, key: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9_\-]", "_", key or "x")
+        return os.path.join(self.root, f"{safe}.jpg")
+
+    def get(self, key: str):
+        if not key:
+            return None
+        with self._lock:
+            if key in self._mem:
+                self._mem.move_to_end(key)
+                img = self._mem[key]
+                if img is not None and not getattr(img, "isNull", lambda: True)():
+                    return img
+                self._mem.pop(key, None)
+        path = self.disk_path(key)
+        if not os.path.isfile(path):
+            return None
+        try:
+            from PyQt6.QtGui import QImage
+
+            img = QImage(path)
+            if img.isNull():
+                return None
+            self.put_mem(key, img)
+            return img
+        except Exception:
+            return None
+
+    def get_url(self, url: str):
+        return self.get(self.key_for_url(url))
+
+    def get_path(self, path: str):
+        return self.get(self.key_for_path(path))
+
+    def put_mem(self, key: str, image) -> None:
+        if not key or image is None or getattr(image, "isNull", lambda: True)():
+            return
+        with self._lock:
+            self._mem[key] = image
+            self._mem.move_to_end(key)
+            while len(self._mem) > self._mem_limit:
+                self._mem.popitem(last=False)
+
+    def put(self, key: str, image, *, persist: bool = True) -> str:
+        """Store image; return cover ref `cache:<key>` for history persistence."""
+        if not key or image is None or getattr(image, "isNull", lambda: True)():
+            return ""
+        self.put_mem(key, image)
+        if persist:
+            path = self.disk_path(key)
+            if not os.path.isfile(path):
+                try:
+                    from PyQt6.QtCore import Qt as _Qt
+
+                    # Avoid re-encoding huge art — scale down for cache.
+                    to_save = image
+                    if max(image.width(), image.height()) > 600:
+                        to_save = image.scaled(
+                            600,
+                            600,
+                            _Qt.AspectRatioMode.KeepAspectRatio,
+                            _Qt.TransformationMode.SmoothTransformation,
+                        )
+                    to_save.save(path, "JPG", 88)
+                except Exception as exc:
+                    log.debug("cover disk write failed: %s", exc)
+        return f"cache:{key}"
+
+    def put_url(self, url: str, image, *, persist: bool = True) -> str:
+        return self.put(self.key_for_url(url), image, persist=persist)
+
+    def put_path(self, path: str, image, *, persist: bool = True) -> str:
+        return self.put(self.key_for_path(path), image, persist=persist)
+
+    def resolve_ref(self, ref: str):
+        """Load from cache:<key>, http(s) URL, or raw key."""
+        ref = (ref or "").strip()
+        if not ref:
+            return None
+        if ref.startswith("cache:"):
+            return self.get(ref[6:])
+        if ref.startswith(("http://", "https://")):
+            return self.get_url(ref)
+        return self.get(ref)
+
+
 def load_config() -> dict:
     """Load persisted user config. Missing or corrupt file returns defaults.
 
@@ -946,6 +1068,8 @@ def load_config() -> dict:
     defaults["star_prompt_shown"] = False
     defaults["setup_completed"] = False
     defaults["hotkey_accessibility_nudge_shown"] = False
+    defaults["soft_switch"] = False
+    defaults["repeat_mode"] = "list"
     try:
         with open(_config_path(), encoding="utf-8") as f:
             data = json.load(f)
@@ -958,9 +1082,13 @@ def load_config() -> dict:
             "star_prompt_shown",
             "setup_completed",
             "hotkey_accessibility_nudge_shown",
+            "soft_switch",
         ):
             if isinstance(data.get(flag), bool):
                 defaults[flag] = data[flag]
+        mode = data.get("repeat_mode")
+        if mode in ("off", "list", "one"):
+            defaults["repeat_mode"] = mode
         return defaults
     except (OSError, json.JSONDecodeError):
         return defaults
@@ -1461,6 +1589,12 @@ class MusicScraper(QThread):
             or "no playable audio source" in error_text
             or "unavailable" in error_text
         ):
+            if self.cookies_from_browser or self.cookies_file:
+                return (
+                    f"Could not find a matching YouTube upload for '{track_title}' "
+                    "(tried alternate searches + closest match). "
+                    "Sign in to YouTube again in your browser, or try another network."
+                )
             return (
                 f"Could not find a matching YouTube upload for '{track_title}' "
                 "(tried closest match). Enable YouTube cookies in Settings if this keeps happening."
@@ -1556,6 +1690,68 @@ class MusicScraper(QThread):
         if not stripped or stripped == terms.strip():
             return search_query
         return f"ytsearch5:{stripped}"
+
+    @staticmethod
+    def _drop_audio_keyword(search_query: str) -> str | None:
+        """Drop a trailing standalone `audio` token from a ytsearch query.
+
+        For some tracks YouTube returns zero hits for `Title Artist audio`
+        while the same query without `audio` finds the official upload
+        immediately. Used as an automatic recovery query.
+        """
+        prefix, sep, terms = search_query.partition(":")
+        if not sep:
+            return None
+        stripped = re.sub(r"\baudio\b", " ", terms, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s+", " ", stripped).strip()
+        if not stripped or stripped == terms.strip():
+            return None
+        kind = prefix if prefix.startswith("ytsearch") else "ytsearch5"
+        if kind == "ytsearch1":
+            kind = "ytsearch5"
+        return f"{kind}:{stripped}"
+
+    def _build_search_queries(
+        self,
+        search_query: str,
+        *,
+        expected_title: str | None = None,
+        expected_artists: str | None = None,
+    ) -> list[str]:
+        """Primary query + automatic recoveries when YouTube returns nothing."""
+        queries: list[str] = []
+
+        def add(q: str | None) -> None:
+            q = (q or "").strip()
+            if q and q not in queries:
+                queries.append(q)
+
+        add(self._widen_search(search_query))
+        simplified = self._simplify_search(search_query)
+        add(self._widen_search(simplified) if simplified.startswith("ytsearch1:") else simplified)
+        no_audio = self._drop_audio_keyword(search_query)
+        if no_audio:
+            add(self._widen_search(no_audio) if no_audio.startswith("ytsearch1:") else no_audio)
+            simplified_na = self._simplify_search(no_audio)
+            add(
+                self._widen_search(simplified_na)
+                if simplified_na.startswith("ytsearch1:")
+                else simplified_na
+            )
+        title = (expected_title or "").strip()
+        artists = (expected_artists or "").strip()
+        if title:
+            lead = ""
+            if artists:
+                lead = re.split(
+                    r"[,&]+|\s+(?:feat\.?|ft\.?)\s+",
+                    artists,
+                    flags=re.IGNORECASE,
+                )[0].strip()
+            if lead:
+                add(f"ytsearch8:{title} {lead}")
+            add(f"ytsearch8:{title}")
+        return queries
 
     # Max spotify-vs-youtube length gap to count as the same recording; the
     # top hit is often the music video or an extended cut.
@@ -2013,12 +2209,13 @@ class MusicScraper(QThread):
 
         expected_path = base + "." + ext
 
-        # Widened query then a simplified fallback; success = an audio file
-        # actually on disk, so an empty search fails loudly.
-        queries = [self._widen_search(search_query)]
-        fallback = self._simplify_search(search_query)
-        if fallback not in queries:
-            queries.append(fallback)
+        # Primary query + automatic recoveries (drop "audio", title-only, …).
+        # Success = an audio file actually on disk, so empty searches fail loudly.
+        queries = self._build_search_queries(
+            search_query,
+            expected_title=expected_title,
+            expected_artists=expected_artists,
+        )
 
         # yt-dlp's maintained defaults first, then a different client family:
         # youtube bot-challenges per-IP and per-client, so a second family is
@@ -2029,58 +2226,89 @@ class MusicScraper(QThread):
             fallback_opts["extractor_args"] = {"youtube": {"player_client": list(retry_clients)}}
         attempts = [("default", ydl_opts), ("fallback", fallback_opts)]
 
-        # uploads that turned out to be blocked or removed for this user; the same
-        # search usually holds another acceptable one
-        gone: set[str] = set()
-        for query in queries:
-            while len(gone) < self._MAX_GONE_UPLOADS:
-                video_url = self._pick_youtube_url(
-                    query,
-                    expected_duration_s,
-                    expected_title=expected_title,
-                    expected_artists=expected_artists,
-                    exclude=gone,
-                )
-                if not video_url:
-                    break
-                upload_gone = False
-                for label, opts in attempts:
-                    # per-attempt bridge captures yt-dlp's own error even when
-                    # ignoreerrors swallows it (no exception, no file)
-                    ytlog = _YtdlpLog()
-                    reason = ""
-                    try:
-                        with self._youtube({**opts, "logger": ytlog}) as ydl:
-                            ydl.extract_info(video_url, download=True)
-                    except Exception as exc:
-                        reason = str(exc)
-                        log.warning(
-                            "download attempt (%s) failed for %s: %s",
-                            label,
-                            video_url,
-                            reason[:300],
-                        )
-                    else:
-                        if not os.path.exists(expected_path):
-                            # the silent case: yt-dlp produced no file without
-                            # raising; the bridge holds the real reason
-                            reason = (ytlog.last_error or "no error reported by yt-dlp").strip()
+        def _try_queries(query_list: list[str]) -> str | None:
+            gone: set[str] = set()
+            for query in query_list:
+                while len(gone) < self._MAX_GONE_UPLOADS:
+                    video_url = self._pick_youtube_url(
+                        query,
+                        expected_duration_s,
+                        expected_title=expected_title,
+                        expected_artists=expected_artists,
+                        exclude=gone,
+                    )
+                    if not video_url:
+                        break
+                    upload_gone = False
+                    for label, opts in attempts:
+                        # per-attempt bridge captures yt-dlp's own error even when
+                        # ignoreerrors swallows it (no exception, no file)
+                        ytlog = _YtdlpLog()
+                        reason = ""
+                        try:
+                            with self._youtube({**opts, "logger": ytlog}) as ydl:
+                                ydl.extract_info(video_url, download=True)
+                        except Exception as exc:
+                            reason = str(exc)
                             log.warning(
-                                "download attempt (%s) produced no file for %s: %s",
+                                "download attempt (%s) failed for %s: %s",
                                 label,
                                 video_url,
                                 reason[:300],
                             )
-                    if os.path.exists(expected_path):
-                        if label != "default":
-                            log.info("recovered via %s player clients", label)
-                        return expected_path
-                    self._note_if_network_blocked(reason)
-                    upload_gone = upload_gone or self._upload_is_gone(reason)
-                if not upload_gone:
-                    break
-                gone.add(video_url.rsplit("=", 1)[-1])
-                log.info("%s is not playable here, trying the next acceptable result", video_url)
+                        else:
+                            if not os.path.exists(expected_path):
+                                # the silent case: yt-dlp produced no file without
+                                # raising; the bridge holds the real reason
+                                reason = (ytlog.last_error or "no error reported by yt-dlp").strip()
+                                log.warning(
+                                    "download attempt (%s) produced no file for %s: %s",
+                                    label,
+                                    video_url,
+                                    reason[:300],
+                                )
+                        if os.path.exists(expected_path):
+                            if label != "default":
+                                log.info("recovered via %s player clients", label)
+                            return expected_path
+                        self._note_if_network_blocked(reason)
+                        upload_gone = upload_gone or self._upload_is_gone(reason)
+                    if not upload_gone:
+                        break
+                    gone.add(video_url.rsplit("=", 1)[-1])
+                    log.info(
+                        "%s is not playable here, trying the next acceptable result",
+                        video_url,
+                    )
+            return None
+
+        landed = _try_queries(queries)
+        if landed:
+            return landed
+
+        # Empty searches with no cookies often mean YouTube's bot gate. Enable
+        # the first usable browser automatically and retry the same queries once.
+        if not self.cookies_from_browser and not self.cookies_file:
+            for browser, label in cookie_browsers_for_platform():
+                if youtube_cookies_problem(cookies_from_browser=browser) is not None:
+                    continue
+                log.warning(
+                    "auto-enabling YouTube cookies from %s after empty/failed searches",
+                    browser,
+                )
+                self.cookies_from_browser = browser
+                self._js_runtime = find_js_runtime()
+                self._auto_cookies_browser = browser
+                try:
+                    self.status_hint.emit(
+                        f"Retrying with {label} YouTube cookies…"
+                    )
+                except Exception:
+                    pass
+                landed = _try_queries(queries)
+                if landed:
+                    return landed
+                break
 
         log.debug("no playable audio landed for query set %r", queries)
         raise RuntimeError("no playable audio source found on YouTube for this track")
@@ -2892,9 +3120,10 @@ class DownloadThumbnail(QThread):
 
     thumbnail_ready = pyqtSignal(str, object)  # url, QImage
 
-    def __init__(self, url):
+    def __init__(self, url, cache: CoverCache | None = None):
         super().__init__()
         self.url = url
+        self._cache = cache
 
     def run(self):
         if not self.url:
@@ -2903,15 +3132,139 @@ class DownloadThumbnail(QThread):
         url = self.url
         if "ab67616d0000b273" in url:
             url = url.replace("ab67616d0000b273", "ab67616d00001e02")
+        cache = self._cache
+        if cache is not None:
+            cached = cache.get_url(self.url)
+            if cached is not None and not cached.isNull():
+                self.thumbnail_ready.emit(self.url, cached)
+                return
         try:
-            response = requests.get(url, timeout=4)
+            response = requests.get(url, timeout=8)
             if response.status_code == 200:
                 image = QImage()
                 if image.loadFromData(response.content):
+                    if cache is not None:
+                        cache.put_url(self.url, image)
                     # Emit with the original url so show_cover matching still works
                     self.thumbnail_ready.emit(self.url, image)
         except Exception as exc:
             log.debug("thumbnail fetch failed: %s", exc)
+
+
+class LibraryBootstrapThread(QThread):
+    """Scan download folder + resolve history paths off the UI thread.
+
+    iCloud Drive paths can stall on hydrate; keeping that work here stops the
+    window from freezing right after open.
+    """
+
+    finished_ok = pyqtSignal(object)  # dict payload
+
+    def __init__(
+        self,
+        root: str,
+        history: list,
+        title_artist_fn,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._root = (root or "").strip()
+        self._history = [dict(e) for e in (history or []) if isinstance(e, dict)]
+        self._title_artist_fn = title_artist_fn
+
+    @staticmethod
+    def _strip_prefix(stem: str) -> str:
+        if len(stem) > 4 and stem[0:2].isdigit() and stem[2:4] in (". ", "- ", "_ "):
+            return stem[4:].strip()
+        return stem
+
+    def run(self):
+        root = self._root
+        payload = {"resolved": [], "discovered": [], "added": 0}
+        if not root or not os.path.isdir(root):
+            self.finished_ok.emit(payload)
+            return
+
+        exts = {".mp3", ".m4a", ".flac", ".opus", ".wav", ".ogg"}
+        # One walk → index for path resolve + new-file discovery.
+        by_stem: dict[str, str] = {}
+        files: list[tuple[str, str, str]] = []  # path, stem, ext
+        try:
+            for dirpath, _dirs, names in os.walk(root):
+                parts = os.path.relpath(dirpath, root).split(os.sep)
+                if any(p.startswith(".") for p in parts if p not in (".", "")):
+                    continue
+                for name in names:
+                    stem, ext = os.path.splitext(name)
+                    if ext.casefold() not in exts:
+                        continue
+                    path = os.path.join(dirpath, name)
+                    stem_cf = stem.casefold().strip()
+                    bare = self._strip_prefix(stem_cf)
+                    by_stem.setdefault(stem_cf, path)
+                    by_stem.setdefault(bare, path)
+                    files.append((path, stem, ext))
+        except OSError as exc:
+            log.warning("library scan walk failed: %s", exc)
+            self.finished_ok.emit(payload)
+            return
+
+        resolved: list[tuple[int, str]] = []
+        for idx, entry in enumerate(self._history):
+            path = (entry.get("path") or "").strip()
+            if path and os.path.isfile(path):
+                continue
+            title = (entry.get("title") or "").strip().casefold()
+            artist = (entry.get("artist") or "").strip().casefold()
+            if not title:
+                continue
+            candidates = []
+            if artist:
+                candidates.extend(
+                    [f"{title} - {artist}", f"{artist} - {title}"]
+                )
+            candidates.append(title)
+            found = ""
+            for key in candidates:
+                found = by_stem.get(key, "")
+                if found:
+                    break
+            if found and found != path:
+                resolved.append((idx, found))
+        payload["resolved"] = resolved
+
+        existing = {
+            (e.get("path") or "").strip().casefold()
+            for e in self._history
+            if (e.get("path") or "").strip()
+        }
+        discovered: list[dict] = []
+        for path, stem, _ext in files:
+            key = path.casefold()
+            if key in existing:
+                continue
+            title, artist = self._title_artist_fn(stem)
+            # Filename-only on bootstrap — mutagen on iCloud can block for seconds.
+            try:
+                mtime = int(os.path.getmtime(path)) if os.path.exists(path) else int(time.time())
+            except OSError:
+                mtime = int(time.time())
+            discovered.append(
+                {
+                    "title": title or stem or "Track",
+                    "artist": artist,
+                    "url": "",
+                    "ok": True,
+                    "path": path,
+                    "cover": "",
+                    "ts": mtime,
+                }
+            )
+            existing.add(key)
+        discovered.sort(key=lambda e: e.get("ts", 0), reverse=True)
+        payload["discovered"] = discovered
+        payload["added"] = len(discovered)
+        self.finished_ok.emit(payload)
 
 
 class SettingsDialog(QDialog):
@@ -2928,9 +3281,11 @@ class SettingsDialog(QDialog):
         from PyQt6.QtWidgets import QFrame, QLabel, QLineEdit, QScrollArea, QSizePolicy, QStyle, QWidget
 
         try:
-            from shazify_ui import LucideIconButton
+            from shazify_ui import LUCIDE_GLYPH, LUCIDE_HIT_SM, LucideIconButton
         except ImportError:
             LucideIconButton = None  # type: ignore
+            LUCIDE_GLYPH = 24  # type: ignore
+            LUCIDE_HIT_SM = 36  # type: ignore
 
         # --- controls ---
         self._show_preview_cb = QCheckBox("Show preview panel")
@@ -3201,7 +3556,10 @@ class SettingsDialog(QDialog):
             row.setContentsMargins(0, 14, 0, 8)
             row.setSpacing(8)
             if LucideIconButton is not None:
-                icon = LucideIconButton(icon_kind, size=24, icon=14)
+                icon = LucideIconButton(
+                    icon_kind, size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH
+                )
+                icon.setStyleSheet("QPushButton{background:transparent;border:none;}")
                 icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 icon.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 row.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -3657,18 +4015,19 @@ class StarPromptNotifier(QDialog):
 
 
 class PermissionsSetupDialog(QDialog):
-    """First-run permissions walkthrough so Automation / Accessibility / FFmpeg don't bite later."""
+    """First-run walkthrough — macOS TCC panes, or Windows SMTC/hotkey/FFmpeg notes."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         from PyQt6.QtGui import QFont
-        from PyQt6.QtWidgets import QFrame, QLabel, QWidget
+        from PyQt6.QtWidgets import QFrame, QLabel
 
         self.setWindowTitle(f"{APP_NAME} setup")
         self.setModal(True)
         self.setMinimumWidth(460)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self._is_win = sys.platform == "win32"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(22, 20, 22, 22)
@@ -3693,19 +4052,33 @@ class PermissionsSetupDialog(QDialog):
         body.setSpacing(10)
 
         title = QLabel("Set up Shazify")
-        title.setFont(QFont(".AppleSystemUIFont", 20, QFont.Weight.Bold))
+        ui_family = "Segoe UI" if self._is_win else ".AppleSystemUIFont"
+        title.setFont(QFont(ui_family, 20, QFont.Weight.Bold))
         body.addWidget(title)
-        blurb = QLabel(
-            "Grant these once so Shazify can read Spotify, catch ⌘⇧D / ⌘⇧A, and convert audio "
-            "without failing mid-download."
-        )
+        if self._is_win:
+            blurb_text = (
+                "Windows has no Accessibility/Automation toggles like macOS. "
+                "Shazify uses System Media Transport Controls for Spotify and "
+                "Ctrl+Shift+D / Ctrl+Shift+A globally — no Privacy Settings grant needed. "
+                "Keep the Spotify desktop app open (not only the browser)."
+            )
+        else:
+            blurb_text = (
+                "Grant these once so Shazify can read Spotify, catch ⌘⇧D / ⌘⇧A, and convert audio "
+                "without failing mid-download."
+            )
+        blurb = QLabel(blurb_text)
         blurb.setWordWrap(True)
         blurb.setStyleSheet("color:rgba(255,255,255,0.55);")
         body.addWidget(blurb)
         body.addSpacing(6)
 
-        self._spotify_status = QLabel("Spotify Automation — needed")
-        self._access_status = QLabel("Accessibility (⌘⇧D / ⌘⇧A) — optional")
+        if self._is_win:
+            self._spotify_status = QLabel("Spotify now-playing (SMTC) — no permission prompt")
+            self._access_status = QLabel("Global hotkeys Ctrl+Shift+D / A — no permission prompt")
+        else:
+            self._spotify_status = QLabel("Spotify Automation — needed")
+            self._access_status = QLabel("Accessibility (⌘⇧D / ⌘⇧A) — optional")
         self._ffmpeg_status = QLabel("FFmpeg — checking…")
         for label in (self._spotify_status, self._access_status, self._ffmpeg_status):
             label.setStyleSheet("color:rgba(255,255,255,0.78);")
@@ -3714,16 +4087,28 @@ class PermissionsSetupDialog(QDialog):
         body.addSpacing(8)
         row = QHBoxLayout()
         row.setSpacing(8)
-        spotify_btn = QPushButton("Allow Spotify")
-        spotify_btn.setObjectName("ghost")
-        spotify_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        spotify_btn.clicked.connect(self._request_spotify)
-        row.addWidget(spotify_btn)
-        access_btn = QPushButton("Open Accessibility")
-        access_btn.setObjectName("ghost")
-        access_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        access_btn.clicked.connect(self._open_accessibility)
-        row.addWidget(access_btn)
+        if self._is_win:
+            tip_btn = QPushButton("Spotify tip")
+            tip_btn.setObjectName("ghost")
+            tip_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            tip_btn.clicked.connect(self._windows_spotify_tip)
+            row.addWidget(tip_btn)
+            smart_btn = QPushButton("About SmartScreen")
+            smart_btn.setObjectName("ghost")
+            smart_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            smart_btn.clicked.connect(self._windows_smartscreen_tip)
+            row.addWidget(smart_btn)
+        else:
+            spotify_btn = QPushButton("Allow Spotify")
+            spotify_btn.setObjectName("ghost")
+            spotify_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            spotify_btn.clicked.connect(self._request_spotify)
+            row.addWidget(spotify_btn)
+            access_btn = QPushButton("Open Accessibility")
+            access_btn.setObjectName("ghost")
+            access_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            access_btn.clicked.connect(self._open_accessibility)
+            row.addWidget(access_btn)
         body.addLayout(row)
 
         done = QPushButton("Continue")
@@ -3735,16 +4120,33 @@ class PermissionsSetupDialog(QDialog):
         body.addWidget(done)
 
         QTimer.singleShot(0, self._refresh_status)
-        QTimer.singleShot(200, self._request_spotify)
+        if not self._is_win:
+            QTimer.singleShot(200, self._request_spotify)
 
     def _refresh_status(self) -> None:
         ffmpeg = get_ffmpeg_path()
         if ffmpeg:
             self._ffmpeg_status.setText(f"FFmpeg — ready ({ffmpeg})")
             self._ffmpeg_status.setStyleSheet("color:rgba(255,255,255,0.9);")
+        elif self._is_win:
+            self._ffmpeg_status.setText(
+                "FFmpeg — missing (bundled build includes it; or winget install Gyan.FFmpeg)"
+            )
+            self._ffmpeg_status.setStyleSheet("color:rgba(255,210,210,0.9);")
         else:
             self._ffmpeg_status.setText("FFmpeg — missing (brew install ffmpeg)")
             self._ffmpeg_status.setStyleSheet("color:rgba(255,210,210,0.9);")
+
+    def _windows_spotify_tip(self) -> None:
+        self._spotify_status.setText(
+            "Spotify — play a track in the desktop app; enable "
+            "Settings → Show desktop overlay when using media keys"
+        )
+
+    def _windows_smartscreen_tip(self) -> None:
+        self._access_status.setText(
+            "SmartScreen — unsigned builds: More info → Run anyway (same idea as macOS Gatekeeper)"
+        )
 
     def _request_spotify(self) -> None:
         """Trigger the TCC Automation prompt via the bash bridge (not Python.app)."""
@@ -3799,7 +4201,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         with contextlib.suppress(Exception):
             self.horizontalLayoutWidget_5.adjustSize()
 
-        self.preview_panel = PreviewPanel(self.frame, self.SongDownloadprogress, self.centralwidget)
+        # Preview is the left column of the same card — not a cut-off side drawer.
+        host = getattr(self, "previewHost", None) or self.centralwidget
+        self.preview_panel = PreviewPanel(
+            self.frame,
+            self.SongDownloadprogress,
+            host,
+            embedded=True,
+        )
+        host_layout = host.layout()
+        if host_layout is None:
+            from PyQt6.QtWidgets import QVBoxLayout
+
+            host_layout = QVBoxLayout(host)
+            host_layout.setContentsMargins(0, 0, 0, 0)
+            host_layout.setSpacing(0)
+        host_layout.addWidget(self.preview_panel)
         self.preview_panel.add_requested.connect(self._add_now_playing_to_queue)
         self.preview_panel.download_requested.connect(self._download_now_playing)
         self.preview_panel.copy_requested.connect(self._copy_now_playing_link)
@@ -3832,12 +4249,67 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # legacy alias used by older stop/download wiring
         self.DownloadBtn = self.DownloadListBtn
         self._history: list[dict] = []
-        self._list_tab = 0  # 0=queue, 1=history
+        self._history_rows: list = []
+        self._playlists: list[dict] = []
+        self._playlist_rows: list = []
+        self._open_playlist_id: str | None = None
+        self._list_tab = 0  # 0=queue, 1=history, 2=playlists
+        self._cover_store = CoverCache()
+        # Backward-compat alias used by older cover paths
+        self._cover_cache: dict[str, object] = self._cover_store._mem
+        self._cover_fetch_inflight: set[str] = set()
+        self._cover_job_q: collections.deque = collections.deque()
+        self._cover_jobs_active = 0
+        self._cover_jobs_max = 4
+        self._player_index = -1
+        self._repeat_mode = str(self._config.get("repeat_mode", "list") or "list")
+        self._soft_switch = bool(self._config.get("soft_switch", False))
+        self._crossfade_active = False
+        self._fade_timer: QTimer | None = None
+        self._setup_offline_player()
         self._load_history()
-        if hasattr(self, "queueTab") and hasattr(self, "historyTab"):
+        self._load_playlists()
+        self._library_boot_thread = None
+        # Defer + background: iCloud folder scans must not freeze first paint.
+        QTimer.singleShot(250, self._bootstrap_library_from_folder)
+        QTimer.singleShot(0, self._sync_list_bottom_inset)
+        if hasattr(self, "listSeg"):
+            self.listSeg.changed.connect(self._set_list_tab)
+        elif hasattr(self, "queueTab") and hasattr(self, "historyTab"):
             self.queueTab.clicked.connect(lambda: self._set_list_tab(0))
             self.historyTab.clicked.connect(lambda: self._set_list_tab(1))
-            self._set_list_tab(0)
+        if hasattr(self, "NewPlaylistBtn"):
+            self.NewPlaylistBtn.clicked.connect(self._create_playlist_dialog)
+        if hasattr(self, "playlistBackBtn"):
+            self.playlistBackBtn.clicked.connect(self._close_playlist_detail)
+        self._app_view = "home"  # home | library | downloads | playlists
+        if hasattr(self, "sideNav"):
+            self.sideNav.navigated.connect(self._on_side_nav)
+            if hasattr(self.sideNav, "set_version"):
+                self.sideNav.set_version(f"v{__version__}")
+            if hasattr(self.sideNav, "live_clicked"):
+                self.sideNav.live_clicked.connect(self._on_live_card)
+            if hasattr(self.sideNav, "set_live_active"):
+                self.sideNav.set_live_active(self._auto_download)
+        if hasattr(self, "HeaderDownloadBtn"):
+            self.HeaderDownloadBtn.clicked.connect(
+                lambda: self._navigate_app("downloads")
+            )
+        if hasattr(self, "HeaderHistoryBtn"):
+            self.HeaderHistoryBtn.clicked.connect(
+                lambda: self._navigate_app("library", list_tab=1)
+            )
+        if hasattr(self, "homeView"):
+            hv = self.homeView
+            hv.play_requested.connect(self._home_play)
+            hv.add_queue_requested.connect(self._home_add_queue)
+            hv.open_downloads.connect(lambda: self._navigate_app("downloads"))
+            hv.open_library.connect(lambda: self._navigate_app("library", list_tab=1))
+            hv.recent_play.connect(self._home_recent_play)
+            if hasattr(hv, "hero_slide_changed"):
+                hv.hero_slide_changed.connect(self._home_hero_slide)
+        QShortcut(QKeySequence("Ctrl+K"), self, activated=self._focus_search)
+        QTimer.singleShot(0, lambda: self._navigate_app("home"))
 
         self.showPreviewCheck.toggled.connect(self.show_preview)
         # on unless the user turned it off: an unticked box means files with no tags or cover
@@ -3876,9 +4348,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._setup_inbox_watcher()
         self._setup_tray()
         self._setup_now_playing_hotkey()
+        self._setup_player_shortcuts()
         self._setup_now_playing_watch()
         if sys.platform == "darwin":
             QTimer.singleShot(0, _ensure_macos_spotify_bridge)
+            QTimer.singleShot(0, self._apply_black_titlebar)
 
         # First launch: walk Automation / Accessibility / FFmpeg so later runs don't fail silently.
         if not bool(self._config.get("setup_completed")):
@@ -3993,17 +4467,36 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._download_path_set = True
             self._config["download_path"] = self.download_path
             save_config(self._config)
+            self._bootstrap_library_from_folder()
             return True
         return False
 
     def _toggle_link_composer(self, show: bool):
-        """Header link icon reveals / hides the paste row."""
-        self.composer.setVisible(bool(show))
+        """Search bar is always visible — shortcut just focuses it."""
+        if hasattr(self, "composer"):
+            self.composer.setVisible(True)
         if show:
-            self.PlaylistLink.setFocus(Qt.FocusReason.ShortcutFocusReason)
-            self.PlaylistLink.selectAll()
-        else:
+            self._focus_search()
+        elif hasattr(self, "PlaylistLink"):
             self.PlaylistLink.clearFocus()
+
+    def _apply_player_bar_cover(self, entry: dict | None) -> None:
+        bar = getattr(self, "PlayerBar", None)
+        if bar is None or not hasattr(bar, "set_cover_image"):
+            return
+        if not isinstance(entry, dict):
+            bar.set_cover_image(None)
+            return
+        store = getattr(self, "_cover_store", None)
+        cover = (entry.get("cover") or "").strip()
+        path = (entry.get("path") or "").strip()
+        img = None
+        if store is not None:
+            if cover:
+                img = store.resolve_ref(cover)
+            if (img is None or img.isNull()) and path:
+                img = store.get_path(path)
+        bar.set_cover_image(img)
 
     def open_settings(self):
         """Full settings dialog: Interface, Downloads, Files, Matching, YouTube."""
@@ -4018,7 +4511,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             new = dialog.result_config()
             old_scale = self._config.get("ui_scale", "100")
+            path_changed = False
             if new.get("download_path"):
+                path_changed = new["download_path"] != self.download_path
                 self.download_path = new["download_path"]
                 self._download_path_set = True
             self._config.update({s.key: s.coerce(new.get(s.key, s.default)) for s in SETTINGS})
@@ -4037,7 +4532,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._remember_meta_tags(tags_on)
             self._set_auto_download(auto_on, persist=False)
             save_config(self._config)
-            self.statusMsg.setText("Settings saved")
+            self.set_status("Settings saved", "success")
+            if path_changed:
+                self._bootstrap_library_from_folder()
             if self._config.get("ui_scale") != old_scale:
                 self._apply_new_ui_scale()
 
@@ -4313,6 +4810,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         ok_count = 0
         total_tracks = 0
         scraper = self._live_scraper()
+        # Remember browser cookies the scraper had to enable mid-run.
+        auto_browser = getattr(scraper, "_auto_cookies_browser", None) if scraper else None
+        if auto_browser and not self._config.get("cookies_from_browser"):
+            self._config["cookies_from_browser"] = auto_browser
+            self._config["cookies_file"] = None
+            save_config(self._config)
+            log.info("persisted auto YouTube cookies from %s", auto_browser)
         if scraper is not None:
             ok_count = max(int(getattr(scraper, "counter", 0) or 0) - failed_count, 0)
             total_tracks = int(getattr(scraper, "_total_tracks", 0) or 0)
@@ -4462,6 +4966,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.statusMsg.set_status(message, kind)
         else:
             self.statusMsg.setText(message)
+        # Preview drawer mirrors status above Auto-download.
+        panel = getattr(self, "preview_panel", None)
+        if panel is not None and hasattr(panel, "set_status"):
+            panel.set_status(message, kind)
 
     @pyqtSlot(str)
     def _on_youtube_gate(self, message: str) -> None:
@@ -4510,9 +5018,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if cover:
             self._fetch_cover(cover, target="panel")
 
-        # Keep the queue row label in sync (history then gets a real title).
+        # Keep the queue row label + cover in sync (history then gets a real title).
         url = getattr(self, "_current_link", "") or ""
-        if url and (title or artists):
+        if url and (title or artists or cover):
             row = self._row_for_url(url)
             if row is not None:
                 if title:
@@ -4521,6 +5029,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 if artists:
                     row.artist = artists
                     row._sub.setText(row._subtitle())
+                if cover:
+                    self._apply_row_cover(row, cover)
                 self._persist_queue()
 
         self.MainSongName.setText(title + (" - " + artists if artists else ""))
@@ -4534,21 +5044,94 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self._active_threads.append(meta_thread)
             meta_thread.finished.connect(lambda: self._cleanup_thread(meta_thread))
             meta_thread.start()
+        # Every successfully produced file becomes a History library entry.
+        path = (song_meta.get("file") or "").strip()
+        if path and os.path.isfile(path):
+            self._append_history(
+                title=(song_meta.get("title") or "").strip(),
+                artist=(song_meta.get("artists") or "").strip(),
+                url=getattr(self, "_current_link", "") or "",
+                ok=True,
+                path=path,
+                cover=(song_meta.get("cover") or "").strip(),
+            )
 
     def _fetch_cover(self, cover_url: str, target: str = "auto"):
-        """Fetch cover art for the preview panel."""
+        """Fetch cover art for the preview panel and/or list rows."""
         if not cover_url:
             return
-        thumb_thread = DownloadThumbnail(cover_url)
+        store = getattr(self, "_cover_store", None)
+        if store is not None:
+            cached = store.resolve_ref(cover_url)
+            if cached is not None and not cached.isNull():
+                self._deliver_cover(cover_url, cached, target)
+                return
+        else:
+            cached = self._cover_cache.get(cover_url)
+            if cached is not None and not getattr(cached, "isNull", lambda: True)():
+                self._deliver_cover(cover_url, cached, target)
+                return
+        if cover_url.startswith("cache:"):
+            return
+        if cover_url in getattr(self, "_cover_fetch_inflight", set()):
+            return
+        self._cover_fetch_inflight.add(cover_url)
+        thumb_thread = DownloadThumbnail(cover_url, cache=store)
 
         def _deliver(url, image):
-            if target in ("auto", "hero", "panel"):
-                self.preview_panel.show_cover(url, image)
+            self._cover_fetch_inflight.discard(url)
+            if image is not None and not image.isNull():
+                if store is not None:
+                    store.put_url(url, image)
+                else:
+                    self._cover_cache[url] = image
+            self._deliver_cover(url, image, target)
 
         thumb_thread.thumbnail_ready.connect(_deliver)
         self._active_threads.append(thumb_thread)
-        thumb_thread.finished.connect(lambda: self._cleanup_thread(thumb_thread))
+        thumb_thread.finished.connect(
+            lambda: (
+                self._cleanup_thread(thumb_thread),
+                self._cover_fetch_inflight.discard(cover_url),
+            )
+        )
         thumb_thread.start()
+
+    def _deliver_cover(self, cover_url: str, image, target: str = "auto") -> None:
+        if target in ("auto", "panel"):
+            self.preview_panel.show_cover(cover_url, image)
+        if target in ("auto", "hero", "panel") and image is not None:
+            hv = getattr(self, "homeView", None)
+            if hv is not None and hasattr(hv, "wanted_cover"):
+                wanted = (hv.wanted_cover() or "").strip()
+                refs = {cover_url}
+                if cover_url.startswith(("http://", "https://")):
+                    refs.add(f"cache:{CoverCache.key_for_url(cover_url)}")
+                if wanted and (wanted in refs or wanted == cover_url):
+                    hv.set_hero_cover(image)
+        if target in ("auto", "row", "list") and image is not None:
+            refs = {cover_url}
+            if cover_url.startswith(("http://", "https://")):
+                refs.add(f"cache:{CoverCache.key_for_url(cover_url)}")
+            for row in list(getattr(self, "_link_rows", []) or []):
+                if hasattr(row, "cover_url") and row.cover_url() in refs:
+                    row.set_cover_image(image)
+            for row in list(getattr(self, "_history_rows", []) or []):
+                if hasattr(row, "cover_url") and row.cover_url() in refs:
+                    row.set_cover_image(image)
+
+    def _apply_row_cover(self, row, cover_url: str) -> None:
+        cover_url = (cover_url or "").strip()
+        if not cover_url or row is None:
+            return
+        row.set_cover_url(cover_url)
+        store = getattr(self, "_cover_store", None)
+        cached = store.resolve_ref(cover_url) if store is not None else self._cover_cache.get(cover_url)
+        if cached is not None and not getattr(cached, "isNull", lambda: True)():
+            row.set_cover_image(cached)
+            return
+        if cover_url.startswith(("http://", "https://")):
+            self._fetch_cover(cover_url, target="row")
 
     def _cleanup_thread(self, thread):
         """Remove finished thread from active list."""
@@ -4603,25 +5186,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if self._is_downloading:
             self._set_download_busy(True, 0)
 
-    # DRAGGLESS INTERFACE
+    # Custom window drag only when frameless; native chrome handles move otherwise.
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        frameless = bool(self.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        if frameless and event.button() == Qt.MouseButton.LeftButton:
             self.m_drag = True
             self.m_DragPosition = event.globalPosition().toPoint() - self.pos()
             event.accept()
             self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, QMouseEvent):
         try:
-            if Qt.MouseButton.LeftButton and self.m_drag:
+            if getattr(self, "m_drag", False) and QMouseEvent.buttons() & Qt.MouseButton.LeftButton:
                 self.move(QMouseEvent.globalPosition().toPoint() - self.m_DragPosition)
                 QMouseEvent.accept()
+                return
         except AttributeError:
             pass
+        super().mouseMoveEvent(QMouseEvent)
 
     def mouseReleaseEvent(self, QMouseEvent):
         self.m_drag = False
         self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+        super().mouseReleaseEvent(QMouseEvent)
 
     def _remember_meta_tags(self, on: bool):
         self._config["add_meta_tags"] = on
@@ -4630,6 +5219,23 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def _remember_show_preview(self, on: bool):
         self._config["show_preview"] = bool(on)
         save_config(self._config)
+
+    def _setup_player_shortcuts(self) -> None:
+        """Space / media keys / ⌘←⌘→ control the offline History player."""
+
+        def _bind(seq, slot) -> None:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(slot)
+
+        _bind(Qt.Key.Key_Space, self._toggle_offline_playback)
+        _bind(Qt.Key.Key_MediaTogglePlayPause, self._toggle_offline_playback)
+        _bind(Qt.Key.Key_MediaPlay, self._toggle_offline_playback)
+        _bind(Qt.Key.Key_MediaPause, self._toggle_offline_playback)
+        _bind(Qt.Key.Key_MediaNext, self._play_next_history)
+        _bind(Qt.Key.Key_MediaPrevious, self._play_previous_history)
+        _bind("Ctrl+Right", self._play_next_history)
+        _bind("Ctrl+Left", self._play_previous_history)
 
     def _setup_now_playing_hotkey(self):
         """⌘⇧D downloads now-playing; ⌘⇧A only queues it.
@@ -4646,10 +5252,38 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._now_playing_add_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self._now_playing_add_shortcut.activated.connect(self._add_now_playing_to_queue)
 
-        if sys.platform != "darwin":
+        if sys.platform == "darwin":
+            # System-wide: NSEvent monitors as belt-and-suspenders
+            QTimer.singleShot(200, self._install_global_now_playing_hotkey)
+        elif sys.platform == "win32":
+            # RegisterHotKey needs a real HWND — wait until the window is shown.
+            QTimer.singleShot(400, self._install_windows_now_playing_hotkey)
+
+    def _install_windows_now_playing_hotkey(self) -> None:
+        if getattr(self, "_hotkey_ready", False):
             return
-        # System-wide: NSEvent monitors as belt-and-suspenders
-        QTimer.singleShot(200, self._install_global_now_playing_hotkey)
+        try:
+            from shazify_windows import register_global_hotkeys
+        except Exception as exc:
+            log.warning("windows hotkey helper missing: %s", exc)
+            return
+        hwnd = int(self.winId()) if self.winId() else 0
+        if not hwnd:
+            QTimer.singleShot(500, self._install_windows_now_playing_hotkey)
+            return
+        filt = register_global_hotkeys(
+            hwnd,
+            on_download=self._download_now_playing,
+            on_queue=self._add_now_playing_to_queue,
+        )
+        if filt is None:
+            log.warning("could not arm Ctrl+Shift+D / A; use tray / in-window shortcuts")
+            return
+        app = QApplication.instance()
+        if app is not None:
+            app.installNativeEventFilter(filt)
+        self._windows_hotkey_filter = filt
+        self._hotkey_ready = True
 
     def _install_global_now_playing_hotkey(self):
         if getattr(self, "_hotkey_ready", False):
@@ -4819,6 +5453,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     def _spotify_now_playing(self) -> dict | None:
         """Read Spotify's current track: url, title, artist, cover."""
+        if sys.platform == "win32":
+            return self._spotify_now_playing_windows()
         if sys.platform != "darwin":
             return None
         cached = self._read_nowplaying_file()
@@ -4836,6 +5472,34 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return cached
         # Do not call osascript from Python.app — it hangs on Automation prompts
         # and freezes the poll loop. The bash bridge owns Spotify access.
+        return None
+
+    def _spotify_now_playing_windows(self) -> dict | None:
+        """SMTC via PowerShell + public search for a track URL (no Privacy Settings)."""
+        try:
+            from shazify_windows import read_spotify_now_playing, write_nowplaying_file
+        except Exception as exc:
+            log.debug("windows now-playing helper missing: %s", exc)
+            return None
+        # Keep a bridge file so the same poller path as macOS stays warm.
+        with contextlib.suppress(Exception):
+            write_nowplaying_file(self._nowplaying_file_path())
+        cached = self._read_nowplaying_file(max_age_s=8.0)
+        if isinstance(cached, dict) and cached.get("_idle"):
+            return None
+        if isinstance(cached, dict) and cached.get("url"):
+            return cached
+        live = read_spotify_now_playing()
+        if not live:
+            return None
+        if live.get("url"):
+            return live
+        # Title/artist without a resolved URL — surface status, skip download.
+        if live.get("title"):
+            self.set_status(
+                f"Playing: {live.get('title')} — could not resolve Spotify link",
+                "info",
+            )
         return None
 
     def _setup_now_playing_watch(self):
@@ -4885,6 +5549,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             or prev.get("cover") != result.get("cover")
         )
         self._live_now_playing = result
+        if changed and getattr(self, "_app_view", "") == "home":
+            self._refresh_home_view()
         # During a manual/auto download keep the download cover on the card,
         # but still notice track changes so Auto can queue the next song.
         if getattr(self, "_is_downloading", False):
@@ -4957,6 +5623,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._auto_download = on
         self._config["auto_download"] = on
         self.preview_panel.set_auto_download(on)
+        if hasattr(self, "sideNav") and hasattr(self.sideNav, "set_live_active"):
+            self.sideNav.set_live_active(on)
         if persist:
             save_config(self._config)
         if on:
@@ -5005,7 +5673,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
         title = (track.get("title") or "").strip()
         artist = (track.get("artist") or "").strip()
-        self.add_queue_item(url, title=title, artist=artist)
+        cover = (track.get("cover") or "").strip()
+        self.add_queue_item(url, title=title, artist=artist, cover_url=cover)
         label = f"{title} — {artist}" if title and artist else (title or url)
         if self._is_downloading:
             if url not in self._queue:
@@ -5059,7 +5728,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         url = live["url"]
         title = live.get("title", "")
         artist = live.get("artist", "")
-        self.add_queue_item(url, title=title, artist=artist)
+        cover = live.get("cover", "")
+        self.add_queue_item(url, title=title, artist=artist, cover_url=cover)
         self._queue.clear()
         self._mark_row_status(url, "downloading")
         self.restore_from_tray()
@@ -5097,7 +5767,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         url = result["url"]
         title = result.get("title", "")
         artist = result.get("artist", "")
-        added = self.add_queue_item(url, title=title, artist=artist)
+        cover = result.get("cover", "")
+        added = self.add_queue_item(url, title=title, artist=artist, cover_url=cover)
         label = f"{title} — {artist}" if title and artist else (title or url)
         self.restore_from_tray()
         if added:
@@ -5171,27 +5842,288 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         else:
             self.set_status(f"Already in list: {label}", "info")
 
-    def _set_list_tab(self, index: int) -> None:
-        """Switch Queue / History text tabs — one list area underneath."""
-        self._list_tab = 0 if index <= 0 else 1
+    def _navigate_app(self, view: str, *, list_tab: int | None = None) -> None:
+        """Top-level views: home | library | downloads | playlists."""
+        view = (view or "home").strip().lower()
+        if view not in ("home", "library", "downloads", "playlists"):
+            view = "home"
+        self._app_view = view
+        if hasattr(self, "viewStack"):
+            # 0 = HomeView, 1 = Library host
+            self.viewStack.setCurrentIndex(0 if view == "home" else 1)
+        if view == "home":
+            if hasattr(self, "sideNav"):
+                self.sideNav.set_active("home")
+            self._refresh_home_view()
+            return
+        # Library-like hosts
+        if list_tab is None:
+            list_tab = {"library": 1, "downloads": 0, "playlists": 2}.get(view, 0)
+        if hasattr(self, "sectionTitle"):
+            titles = {
+                "library": ("Library", "Queue, local files, and playlists."),
+                "downloads": ("Downloads", "Queue Spotify links and download them."),
+                "playlists": (
+                    "Playlists",
+                    "Organize your favorite tracks into collections.",
+                ),
+            }
+            title, sub = titles.get(view, titles["library"])
+            self.sectionTitle.setText(title)
+            if hasattr(self, "sectionSub"):
+                self.sectionSub.setText(sub)
+        if hasattr(self, "sideNav"):
+            self.sideNav.set_active(view if view != "library" else "library")
+        self._set_list_tab(list_tab, update_nav=False)
+
+    def _set_list_tab(self, index: int, *, update_nav: bool = True) -> None:
+        """Switch Queue / History / Playlists inside the Library host."""
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            index = 0
+        self._list_tab = 0 if index <= 0 else (2 if index >= 2 else 1)
+        # Ensure library host is visible when switching tabs from player/reveal.
+        if hasattr(self, "viewStack") and self.viewStack.currentIndex() != 1:
+            if getattr(self, "_app_view", "home") == "home":
+                self._app_view = (
+                    "downloads"
+                    if self._list_tab == 0
+                    else ("playlists" if self._list_tab == 2 else "library")
+                )
+            self.viewStack.setCurrentIndex(1)
+        if hasattr(self, "listSeg"):
+            self.listSeg.set_index(self._list_tab, emit=False)
         if hasattr(self, "listTabs"):
             self.listTabs.setCurrentIndex(self._list_tab)
-        for btn, active in (
-            (getattr(self, "queueTab", None), self._list_tab == 0),
-            (getattr(self, "historyTab", None), self._list_tab == 1),
-        ):
-            if btn is None:
-                continue
-            btn.setProperty("active", "true" if active else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-            btn.update()
+        if hasattr(self, "actionStack"):
+            self.actionStack.setCurrentIndex(1)
+        show_dl = self._list_tab == 0
+        show_pl = self._list_tab == 2
+        if hasattr(self, "tabHeadHost"):
+            # Playlists page is a dedicated header + card grid (no Queue/History segs).
+            self.tabHeadHost.setVisible(not show_pl)
+        if hasattr(self, "ClearQueueBtn"):
+            # Queue + History share Clear; Playlists uses New playlist instead.
+            self.ClearQueueBtn.setVisible(not show_pl)
+        if hasattr(self, "NewPlaylistBtn"):
+            self.NewPlaylistBtn.setVisible(show_pl)
+        if hasattr(self, "statusMsg"):
+            self.statusMsg.setVisible(show_dl)
+        if hasattr(self, "DownloadListBtn"):
+            self.DownloadListBtn.setVisible(show_dl)
+        if hasattr(self, "listFooter"):
+            self.listFooter.setVisible(show_dl)
+        if show_pl and hasattr(self, "sectionTitle"):
+            self.sectionTitle.setText("Playlists")
+            if hasattr(self, "sectionSub"):
+                self.sectionSub.setText(
+                    "Organize your favorite tracks into collections."
+                )
+        if update_nav and hasattr(self, "sideNav"):
+            if self._list_tab == 0:
+                self.sideNav.set_active("downloads")
+                self._app_view = "downloads"
+            elif self._list_tab == 1:
+                self.sideNav.set_active("library")
+                self._app_view = "library"
+            else:
+                self.sideNav.set_active("playlists")
+                self._app_view = "playlists"
+        if self._list_tab == 2:
+            self._render_playlists()
         self._refresh_clear_enabled()
+        QTimer.singleShot(0, self._sync_list_bottom_inset)
+
+    def _sync_list_bottom_inset(self) -> None:
+        """Keep list content clear of the in-glass download footer."""
+        footer = getattr(self, "listFooter", None)
+        from shazify_ui import SPACE_2XL, SPACE_LG
+
+        inset = SPACE_2XL
+        if footer is not None and footer.isVisible():
+            inset = max(footer.sizeHint().height(), footer.height(), 56) + SPACE_LG
+        for name in ("QueueList", "HistoryList", "PlaylistList", "PlaylistTracksList"):
+            lst = getattr(self, name, None)
+            if lst is not None:
+                lst.setViewportMargins(0, 0, 0, inset)
+
+    def _focus_search(self) -> None:
+        if hasattr(self, "PlaylistLink"):
+            self.PlaylistLink.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            self.PlaylistLink.selectAll()
+
+    def _on_side_nav(self, key: str) -> None:
+        key = (key or "").strip()
+        if key == "home":
+            self._navigate_app("home")
+        elif key == "downloads":
+            self._navigate_app("downloads")
+        elif key == "library":
+            self._navigate_app("library", list_tab=1)
+        elif key == "playlists":
+            self._navigate_app("playlists")
+        elif key == "search":
+            self._focus_search()
+        elif key == "settings":
+            self.open_settings()
+        elif key == "about":
+            webbrowser.open("https://github.com/mohmedi-reza/shazify-spotify-downloader")
+
+    def _on_live_card(self) -> None:
+        """Spotify Live card — toggle auto-download and jump to Downloads."""
+        on = not bool(getattr(self, "_auto_download", False))
+        self._set_auto_download(on)
+        if hasattr(self, "sideNav") and hasattr(self.sideNav, "set_live_active"):
+            self.sideNav.set_live_active(on)
+        self._navigate_app("downloads")
+        self.set_status(
+            "Auto-download on — new Spotify tracks join the queue"
+            if on
+            else "Auto-download off",
+            "info",
+        )
+
+    def _home_hero_slides(self) -> list[dict]:
+        """Live track first (if any), then recent history — for the cover carousel."""
+        slides: list[dict] = []
+        seen: set[str] = set()
+        live = getattr(self, "_live_now_playing", None) or {}
+        if (live.get("title") or live.get("cover") or live.get("url")):
+            key = (live.get("url") or live.get("title") or "").strip()
+            slides.append(
+                {
+                    "title": (live.get("title") or "Now playing").strip(),
+                    "artist": (live.get("artist") or "").strip(),
+                    "cover": (live.get("cover") or "").strip(),
+                    "url": (live.get("url") or "").strip(),
+                    "path": "",
+                }
+            )
+            if key:
+                seen.add(key)
+        for entry in (getattr(self, "_history", []) or [])[:6]:
+            key = (entry.get("url") or entry.get("path") or entry.get("title") or "").strip()
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            slides.append(
+                {
+                    "title": (entry.get("title") or "Track").strip(),
+                    "artist": (entry.get("artist") or "").strip(),
+                    "cover": (entry.get("cover") or "").strip(),
+                    "url": (entry.get("url") or "").strip(),
+                    "path": (entry.get("path") or "").strip(),
+                }
+            )
+            if len(slides) >= 4:
+                break
+        return slides
+
+    def _refresh_home_view(self) -> None:
+        hv = getattr(self, "homeView", None)
+        if hv is None:
+            return
+        slides = self._home_hero_slides()
+        self._home_hero_index = min(
+            int(getattr(self, "_home_hero_index", 0) or 0),
+            max(0, len(slides) - 1),
+        )
+        if not slides:
+            hv.set_hero("", "", cover_url="")
+            hv.set_hero_cover(None)
+            if hasattr(hv, "set_hero_slides"):
+                hv.set_hero_slides(0, 1)
+            self._render_home_recent()
+            return
+        idx = self._home_hero_index
+        slide = slides[idx]
+        hv.set_hero(slide["title"], slide["artist"], cover_url=slide.get("cover") or "")
+        if hasattr(hv, "set_hero_slides"):
+            hv.set_hero_slides(idx, len(slides))
+        cover = (slide.get("cover") or "").strip()
+        if cover:
+            store = getattr(self, "_cover_store", None)
+            cached = (
+                store.resolve_ref(cover)
+                if store is not None
+                else self._cover_cache.get(cover)
+            )
+            if cached is not None and not getattr(cached, "isNull", lambda: True)():
+                hv.set_hero_cover(cached)
+            else:
+                self._fetch_cover(cover, target="hero")
+        else:
+            hv.set_hero_cover(None)
+        self._render_home_recent()
+
+    def _home_hero_slide(self, index: int) -> None:
+        slides = self._home_hero_slides()
+        if not slides:
+            return
+        self._home_hero_index = int(index) % len(slides)
+        self._refresh_home_view()
+
+    def _render_home_recent(self) -> None:
+        hv = getattr(self, "homeView", None)
+        if hv is None or not hasattr(hv, "recentList"):
+            return
+        from shazify_ui import HistoryRow
+
+        lst = hv.recentList
+        lst.clear()
+        for i, entry in enumerate((getattr(self, "_history", []) or [])[:8]):
+            title = (entry.get("title") or "Track").strip()
+            artist = (entry.get("artist") or "").strip()
+            path = (entry.get("path") or "").strip()
+            url = (entry.get("url") or "").strip()
+            cover = (entry.get("cover") or "").strip()
+            row = HistoryRow(
+                title=title, artist=artist, path=path, url=url, cover_url=cover
+            )
+            row.played = lambda r, idx=i: self._home_recent_play(idx)
+            row.removed = lambda _r: self._navigate_app("library", list_tab=1)
+            row.remove_label = "Open in Library"
+            row.playlist_menu = self._fill_add_to_playlist_menu
+            item = QListWidgetItem(lst)
+            item.setSizeHint(row.sizeHint())
+            lst.addItem(item)
+            lst.setItemWidget(item, row)
+            self._ensure_row_cover(row, cover=cover, url=url, path=path, entry=entry)
+
+    def _home_play(self) -> None:
+        live = getattr(self, "_live_now_playing", None) or {}
+        if self._history:
+            self._play_history_entry(self._history[0])
+            return
+        if live.get("url"):
+            self._add_now_playing_to_queue()
+            self._navigate_app("downloads")
+            return
+        self._navigate_app("library", list_tab=1)
+
+    def _home_add_queue(self) -> None:
+        live = getattr(self, "_live_now_playing", None) or {}
+        if live.get("url"):
+            self._add_now_playing_to_queue()
+        else:
+            self._focus_search()
+        self._navigate_app("downloads")
+
+    def _home_recent_play(self, index: int) -> None:
+        if 0 <= index < len(getattr(self, "_history", []) or []):
+            self._play_history_entry(self._history[index])
 
     def _refresh_clear_enabled(self) -> None:
         if not hasattr(self, "ClearQueueBtn"):
             return
-        if getattr(self, "_list_tab", 0) == 1:
+        tab = getattr(self, "_list_tab", 0)
+        if tab == 2:
+            self.ClearQueueBtn.setVisible(False)
+            return
+        self.ClearQueueBtn.setVisible(True)
+        if tab == 1:
             n = len(getattr(self, "_history", []) or [])
             self.ClearQueueBtn.setEnabled(n > 0)
         else:
@@ -5199,9 +6131,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.ClearQueueBtn.setEnabled(n > 0 and not self._is_downloading)
 
     def _clear_active_list(self) -> None:
-        if getattr(self, "_list_tab", 0) == 1:
+        tab = getattr(self, "_list_tab", 0)
+        if tab == 1:
             self._clear_history()
-        else:
+        elif tab == 0:
             self._clear_queue_list()
 
     def _refresh_queue_count(self):
@@ -5211,6 +6144,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         if hasattr(self, "queueCount"):
             self.queueCount.setText(str(n))
+        if hasattr(self, "listSeg"):
+            self.listSeg.set_badge(0, str(n) if n else "")
         if hasattr(self, "queueStack"):
             # 0 = empty state, 1 = list
             self.queueStack.setCurrentIndex(0 if n == 0 else 1)
@@ -5230,11 +6165,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 # Keep unfinished work; drop finished downloads from the saved list
                 if status in ("done",):
                     continue
+                cover = ""
+                if hasattr(row, "cover_url"):
+                    cover = row.cover_url() or ""
                 items.append(
                     {
                         "url": row.url,
                         "title": getattr(row, "title", "") or "",
                         "artist": getattr(row, "artist", "") or "",
+                        "cover": cover,
                         "status": "queued" if status == "downloading" else status,
                     }
                 )
@@ -5272,6 +6211,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 url,
                 title=(entry.get("title") or "").strip(),
                 artist=(entry.get("artist") or "").strip(),
+                cover_url=(entry.get("cover") or "").strip(),
                 persist=False,
             ):
                 restored += 1
@@ -5284,6 +6224,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         title: str = "",
         artist: str = "",
         persist: bool = True,
+        cover_url: str = "",
     ) -> bool:
         """Append a Spotify URL to the visual queue. Returns False if duplicate."""
         url = (url or "").strip()
@@ -5295,14 +6236,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if bad:
             self.set_status(f"Not a Spotify playlist, album or track link: {url}", "error")
             return False
-        row = QueueRow(url, title=title, artist=artist)
+        row = QueueRow(url, title=title, artist=artist, cover_url=cover_url)
         row.removed = self._remove_queue_row
         row.retried = self._retry_queue_row
+        row.playlist_menu = self._fill_add_to_playlist_menu
         item = QListWidgetItem(self.QueueList)
         item.setSizeHint(row.sizeHint())
         self.QueueList.addItem(item)
         self.QueueList.setItemWidget(item, row)
         self._link_rows.append(row)
+        self._ensure_row_cover(row, cover=cover_url, url=url)
         if persist:
             self._refresh_queue_count()
         else:
@@ -5427,29 +6370,49 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 candidate.set_status(status)
                 row = candidate
                 break
-        if status in ("done", "failed") and row is not None:
-            self._append_history(
-                title=getattr(row, "title", "") or url,
-                artist=getattr(row, "artist", "") or "",
-                url=url,
-                ok=(status == "done"),
-            )
-        # Successful downloads leave the queue (history keeps them); failures stay for retry.
+        # Successful downloads leave the queue; History is filled per-track via
+        # add_song_META. Failures stay in the queue for retry.
         if status == "done" and row is not None:
             self._remove_queue_row(row)
             return
         self._refresh_queue_count()
 
-    def _append_history(self, title: str, artist: str, url: str, ok: bool):
+    def _append_history(
+        self,
+        title: str,
+        artist: str,
+        url: str,
+        ok: bool,
+        *,
+        path: str = "",
+        cover: str = "",
+    ):
+        if not ok:
+            return
+        path = (path or "").strip()
         entry = {
-            "title": title,
-            "artist": artist,
-            "url": url,
-            "ok": ok,
+            "title": (title or "").strip() or "Track",
+            "artist": (artist or "").strip(),
+            "url": (url or "").strip(),
+            "ok": True,
+            "path": path,
+            "cover": (cover or "").strip(),
             "ts": int(time.time()),
         }
+        # Dedupe by local file path (or url+title when path missing).
+        key = path.casefold() if path else f"{entry['url']}|{entry['title']}".casefold()
+        self._history = [
+            e
+            for e in self._history
+            if (
+                (e.get("path") or "").strip().casefold()
+                if (e.get("path") or "").strip()
+                else f"{e.get('url', '')}|{e.get('title', '')}".casefold()
+            )
+            != key
+        ]
         self._history.insert(0, entry)
-        self._history = self._history[:40]
+        self._history = self._history[:80]
         self._persist_history()
         self._render_history()
 
@@ -5461,7 +6424,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 dir=os.path.dirname(path), prefix="history-", suffix=".tmp"
             )
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"version": 1, "items": self._history}, f, indent=2)
+                json.dump({"version": 2, "items": self._history}, f, indent=2)
             os.replace(tmp, path)
         except (OSError, TypeError, ValueError) as exc:
             log.warning("could not save history: %s", exc)
@@ -5477,7 +6440,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 data = json.load(f)
             items = data.get("items") if isinstance(data, dict) else None
             if isinstance(items, list):
-                self._history = [i for i in items if isinstance(i, dict)][:40]
+                # Keep playable / successful library entries only.
+                cleaned = []
+                for i in items:
+                    if not isinstance(i, dict):
+                        continue
+                    if i.get("ok") is False:
+                        continue
+                    cleaned.append(i)
+                self._history = cleaned[:80]
         except (OSError, json.JSONDecodeError):
             self._history = []
         self._render_history()
@@ -5486,54 +6457,1420 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if not hasattr(self, "HistoryList"):
             return
         self.HistoryList.clear()
+        self._history_rows = []
         if not self._history:
-            item = QListWidgetItem("No downloads yet")
+            from PyQt6.QtWidgets import QLabel, QWidget
+            from shazify_ui import RADIUS_ROW, SPACE_LG, SPACE_SM, TEXT_MUTED, TEXT_PRIMARY, ui_font
+
+            empty = QWidget()
+            empty.setObjectName("historyEmpty")
+            lay = QVBoxLayout(empty)
+            lay.setContentsMargins(SPACE_LG, 40, SPACE_LG, 40)
+            lay.setSpacing(SPACE_SM)
+            title = QLabel("No downloads yet")
+            title.setFont(ui_font(16, bold=True))
+            title.setStyleSheet(f"color:{TEXT_PRIMARY};background:transparent;")
+            title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            hint = QLabel("Finished tracks show up here for quick replay.")
+            hint.setFont(ui_font(12))
+            hint.setStyleSheet(f"color:{TEXT_MUTED};background:transparent;")
+            hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            hint.setWordWrap(True)
+            lay.addWidget(title)
+            lay.addWidget(hint)
+            empty.setStyleSheet(
+                f"QWidget#historyEmpty{{background:rgba(255,255,255,0.03);"
+                f"border:none;border-radius:{RADIUS_ROW}px;}}"
+            )
+            item = QListWidgetItem()
             item.setFlags(Qt.ItemFlag.NoItemFlags)
+            item.setSizeHint(QSize(280, 140))
             self.HistoryList.addItem(item)
+            self.HistoryList.setItemWidget(item, empty)
             self._refresh_clear_enabled()
             return
         for entry in self._history:
-            ok = bool(entry.get("ok"))
             title = (entry.get("title") or "Track").strip()
             artist = (entry.get("artist") or "").strip()
             url = (entry.get("url") or "").strip()
-            row = QueueRow(url, title=title, artist=artist)
-            row.set_status("done" if ok else "failed")
-            # Failed history rows get Retry; remove drops the history entry.
-            row.retried = lambda r, e=entry: self._retry_history_entry(e)
+            path = (entry.get("path") or "").strip()
+            cover = (entry.get("cover") or "").strip()
+            row = HistoryRow(
+                title=title,
+                artist=artist,
+                path=path,
+                url=url,
+                cover_url=cover,
+            )
+            row.played = lambda r, e=entry: self._play_history_entry(e)
             row.removed = lambda r, e=entry: self._remove_history_entry(e)
+            row.playlist_menu = self._fill_add_to_playlist_menu
             item = QListWidgetItem(self.HistoryList)
             item.setSizeHint(row.sizeHint())
-            item.setToolTip(url)
+            tip = path or url or title
+            item.setToolTip(tip)
             self.HistoryList.addItem(item)
             self.HistoryList.setItemWidget(item, row)
+            self._history_rows.append(row)
+            self._ensure_row_cover(row, cover=cover, url=url, path=path, entry=entry)
+        self._sync_history_playing_ui()
         self._refresh_clear_enabled()
-
-    def _retry_history_entry(self, entry: dict):
-        """Retry a failed history item — puts it back on the queue and downloads."""
-        if not isinstance(entry, dict) or entry.get("ok"):
-            return
-        url = (entry.get("url") or "").strip()
-        if not url:
-            self.set_status("Can't retry — no Spotify link saved", "error")
-            return
-        self._retry_download(
-            url,
-            title=(entry.get("title") or "").strip(),
-            artist=(entry.get("artist") or "").strip(),
-        )
+        if getattr(self, "_app_view", "") == "home":
+            self._refresh_home_view()
 
     def _remove_history_entry(self, entry: dict):
         if entry in self._history:
+            idx = self._history.index(entry)
             self._history.remove(entry)
+            if self._player_index == idx:
+                self._stop_offline_player()
+            elif self._player_index > idx:
+                self._player_index -= 1
             self._persist_history()
             self._render_history()
 
     def _clear_history(self):
+        self._stop_offline_player()
         self._history = []
         self._persist_history()
         self._render_history()
         self.set_status("History cleared", "info")
+
+    # --- Playlists -----------------------------------------------------------
+
+    def _load_playlists(self) -> None:
+        path = _playlists_path()
+        self._playlists = []
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                items = data.get("playlists") if isinstance(data, dict) else None
+                if isinstance(items, list):
+                    cleaned = []
+                    for pl in items:
+                        if not isinstance(pl, dict):
+                            continue
+                        pid = (pl.get("id") or "").strip() or str(uuid.uuid4())
+                        name = (pl.get("name") or "Playlist").strip() or "Playlist"
+                        tracks = pl.get("tracks") if isinstance(pl.get("tracks"), list) else []
+                        cleaned.append(
+                            {
+                                "id": pid,
+                                "name": name,
+                                "tracks": [t for t in tracks if isinstance(t, dict)],
+                                "updated": int(pl.get("updated") or time.time()),
+                            }
+                        )
+                    self._playlists = cleaned
+            except (OSError, json.JSONDecodeError) as exc:
+                log.warning("could not load playlists: %s", exc)
+                self._playlists = []
+        self._render_playlists()
+
+    def _persist_playlists(self) -> None:
+        try:
+            path = _playlists_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(path), prefix="playlists-", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "playlists": self._playlists}, f, indent=2)
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError) as exc:
+            log.warning("could not save playlists: %s", exc)
+
+    def _playlist_by_id(self, playlist_id: str) -> dict | None:
+        for pl in self._playlists:
+            if pl.get("id") == playlist_id:
+                return pl
+        return None
+
+    def _track_payload_from_row(self, row) -> dict:
+        path = (getattr(row, "path", "") or "").strip()
+        url = (getattr(row, "url", "") or "").strip()
+        cover = ""
+        if hasattr(row, "cover_url"):
+            cover = (row.cover_url() or "").strip()
+        return {
+            "title": (getattr(row, "title", "") or "").strip(),
+            "artist": (getattr(row, "artist", "") or "").strip(),
+            "path": path,
+            "url": url,
+            "cover": cover,
+        }
+
+    def _fill_add_to_playlist_menu(self, menu, row) -> None:
+        from shazify_ui import lucide_icon
+
+        for pl in self._playlists:
+            act = QAction(lucide_icon("disc"), pl.get("name") or "Playlist", menu)
+            pid = pl.get("id")
+            act.triggered.connect(
+                lambda _=False, playlist_id=pid, r=row: self._add_track_to_playlist(
+                    playlist_id, r
+                )
+            )
+            menu.addAction(act)
+        if self._playlists:
+            menu.addSeparator()
+        neu = QAction(lucide_icon("plus"), "New Playlist…", menu)
+        neu.triggered.connect(lambda _=False, r=row: self._create_playlist_with_track(r))
+        menu.addAction(neu)
+
+    def _add_track_to_playlist(self, playlist_id: str, row) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None or row is None:
+            return
+        track = self._track_payload_from_row(row)
+        key = (
+            (track.get("path") or "").casefold(),
+            (track.get("url") or "").casefold(),
+            (track.get("title") or "").casefold(),
+        )
+        for existing in pl.get("tracks") or []:
+            ek = (
+                (existing.get("path") or "").casefold(),
+                (existing.get("url") or "").casefold(),
+                (existing.get("title") or "").casefold(),
+            )
+            if key[0] and key[0] == ek[0]:
+                self.set_status(f"Already in “{pl.get('name')}”", "info")
+                return
+            if key[1] and key[1] == ek[1]:
+                self.set_status(f"Already in “{pl.get('name')}”", "info")
+                return
+        pl.setdefault("tracks", []).append(track)
+        pl["updated"] = int(time.time())
+        self._persist_playlists()
+        self._render_playlists()
+        if self._open_playlist_id == playlist_id:
+            self._open_playlist_detail(playlist_id)
+        self.set_status(f"Added to “{pl.get('name')}”", "info")
+
+    def _create_playlist_dialog(self) -> None:
+        self._create_playlist_with_track(None)
+
+    def _create_playlist_with_track(self, row=None) -> None:
+        from PyQt6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(self, "New Playlist", "Playlist name:")
+        if not ok:
+            return
+        name = (name or "").strip() or "New Playlist"
+        pl = {
+            "id": str(uuid.uuid4()),
+            "name": name,
+            "tracks": [],
+            "updated": int(time.time()),
+        }
+        self._playlists.insert(0, pl)
+        self._persist_playlists()
+        if row is not None:
+            self._add_track_to_playlist(pl["id"], row)
+        else:
+            self._render_playlists()
+            self.set_status(f"Created “{name}”", "info")
+        if getattr(self, "_list_tab", 0) != 2:
+            self._set_list_tab(2)
+
+    def _rename_playlist(self, playlist_id: str) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(
+            self, "Rename Playlist", "Name:", text=pl.get("name") or ""
+        )
+        if not ok:
+            return
+        name = (name or "").strip()
+        if not name:
+            return
+        pl["name"] = name
+        pl["updated"] = int(time.time())
+        self._persist_playlists()
+        self._render_playlists()
+        if self._open_playlist_id == playlist_id and hasattr(self, "playlistDetailTitle"):
+            self.playlistDetailTitle.setText(name)
+
+    def _delete_playlist(self, playlist_id: str) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Playlist",
+            f"Delete “{pl.get('name')}”? Songs stay in History.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._playlists = [p for p in self._playlists if p.get("id") != playlist_id]
+        self._persist_playlists()
+        if self._open_playlist_id == playlist_id:
+            self._close_playlist_detail()
+        self._render_playlists()
+
+    def _covers_for_playlist(self, pl: dict) -> list:
+        store = getattr(self, "_cover_store", None)
+        images = []
+        for track in (pl.get("tracks") or [])[:8]:
+            if len(images) >= 4:
+                break
+            img = None
+            cover = (track.get("cover") or "").strip()
+            path = (track.get("path") or "").strip()
+            if store is not None:
+                if cover:
+                    img = store.resolve_ref(cover)
+                if (img is None or img.isNull()) and path:
+                    img = store.get_path(path)
+            if img is not None and not img.isNull():
+                images.append(img)
+        return images
+
+    def _render_playlists(self) -> None:
+        if not hasattr(self, "PlaylistList"):
+            return
+        # Stay on / restore detail view if a playlist is open.
+        if self._open_playlist_id and hasattr(self, "playlistStack"):
+            if self.playlistStack.currentIndex() == 1:
+                return
+            self._open_playlist_detail(self._open_playlist_id)
+            return
+        self.PlaylistList.clear()
+        self._playlist_rows = []
+        if not self._playlists:
+            item = QListWidgetItem("No playlists yet — create one or add from History")
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            item.setSizeHint(QSize(420, 48))
+            self.PlaylistList.addItem(item)
+            return
+        for pl in self._playlists:
+            tracks = pl.get("tracks") or []
+            row = PlaylistRow(
+                pl.get("id") or "",
+                pl.get("name") or "Playlist",
+                track_count=len(tracks),
+                covers=self._covers_for_playlist(pl),
+            )
+            row.opened = lambda r, pid=pl.get("id"): self._open_playlist_detail(pid)
+            row.menu_actions = lambda menu, r, pid=pl.get("id"): self._fill_playlist_row_menu(
+                menu, pid
+            )
+            item = QListWidgetItem(self.PlaylistList)
+            item.setSizeHint(row.sizeHint())
+            self.PlaylistList.addItem(item)
+            self.PlaylistList.setItemWidget(item, row)
+            self._playlist_rows.append(row)
+            for track in tracks[:4]:
+                if (track.get("cover") or track.get("path") or track.get("url") or "").strip():
+                    self._warm_track_cover(track)
+
+    def _warm_track_cover(self, track: dict) -> None:
+        """Ensure playlist collage art lands in the disk cover cache."""
+        cover = (track.get("cover") or "").strip()
+        path = (track.get("path") or "").strip()
+        url = (track.get("url") or "").strip()
+        store = getattr(self, "_cover_store", None)
+        if store is not None and cover and store.resolve_ref(cover) is not None:
+            return
+        if store is not None and path and store.get_path(path) is not None:
+            return
+        if path and os.path.isfile(path):
+            self._enqueue_cover_job(
+                ("embedded", path),
+                lambda p=path, t=track: self._warm_embedded_into_cache(p, t),
+            )
+        elif url:
+            self._enqueue_cover_job(
+                ("spotify", url),
+                lambda u=url, t=track: self._warm_spotify_into_cache(u, t),
+            )
+        elif cover.startswith(("http://", "https://")):
+            self._fetch_cover(cover, target="row")
+
+    def _make_cover_stub(self, track: dict, on_image):
+        stub = type("CoverStub", (), {})()
+        stub.title = track.get("title") or ""
+        stub.artist = track.get("artist") or ""
+        stub.path = track.get("path") or ""
+        stub.url = track.get("url") or ""
+        stub._cover_url = (track.get("cover") or "").strip()
+        stub._cover_image = None
+        stub.cover_url = lambda: stub._cover_url
+        stub.set_cover_url = lambda u: setattr(stub, "_cover_url", u)
+        stub.has_cover = lambda: stub._cover_image is not None
+
+        def set_cover_image(image):
+            stub._cover_image = image
+            if callable(on_image):
+                on_image(image, stub)
+
+        stub.set_cover_image = set_cover_image
+        return stub
+
+    def _warm_embedded_into_cache(self, path: str, track: dict) -> None:
+        def _on_image(image, stub):
+            if image is None or getattr(image, "isNull", lambda: True)():
+                return
+            store = getattr(self, "_cover_store", None)
+            if store is None:
+                return
+            ref = store.put_path(path, image)
+            if ref:
+                track["cover"] = ref
+                self._persist_playlists()
+                if getattr(self, "_list_tab", 0) == 2 and not self._open_playlist_id:
+                    QTimer.singleShot(0, self._render_playlists)
+
+        stub = self._make_cover_stub(track, _on_image)
+        self._load_embedded_cover(stub, path, entry=None)
+
+    def _warm_spotify_into_cache(self, url: str, track: dict) -> None:
+        def _on_image(image, stub):
+            if image is None or getattr(image, "isNull", lambda: True)():
+                return
+            cover = (stub._cover_url or "").strip()
+            store = getattr(self, "_cover_store", None)
+            if store is not None and cover.startswith(("http://", "https://")):
+                store.put_url(cover, image)
+            if cover:
+                track["cover"] = cover
+                self._persist_playlists()
+                if getattr(self, "_list_tab", 0) == 2 and not self._open_playlist_id:
+                    QTimer.singleShot(0, self._render_playlists)
+
+        stub = self._make_cover_stub(track, _on_image)
+        self._fetch_spotify_cover_for_row(stub, url, entry=track)
+
+    def _fill_playlist_row_menu(self, menu, playlist_id: str) -> None:
+        from shazify_ui import lucide_icon
+
+        open_act = QAction(lucide_icon("folder"), "Open", menu)
+        open_act.triggered.connect(lambda: self._open_playlist_detail(playlist_id))
+        menu.addAction(open_act)
+        rename = QAction(lucide_icon("tag"), "Rename…", menu)
+        rename.triggered.connect(lambda: self._rename_playlist(playlist_id))
+        menu.addAction(rename)
+        export = QAction(lucide_icon("download"), "Export ZIP…", menu)
+        export.triggered.connect(lambda: self._export_playlist_zip(playlist_id))
+        menu.addAction(export)
+        menu.addSeparator()
+        delete = QAction(lucide_icon("x"), "Delete", menu)
+        delete.triggered.connect(lambda: self._delete_playlist(playlist_id))
+        menu.addAction(delete)
+
+    def _open_playlist_detail(self, playlist_id: str) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None or not hasattr(self, "PlaylistTracksList"):
+            return
+        self._open_playlist_id = playlist_id
+        if hasattr(self, "playlistDetailTitle"):
+            self.playlistDetailTitle.setText(pl.get("name") or "Playlist")
+        self.PlaylistTracksList.clear()
+        tracks = pl.get("tracks") or []
+        if not tracks:
+            item = QListWidgetItem("Empty playlist — add songs from History")
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.PlaylistTracksList.addItem(item)
+        else:
+            for track in tracks:
+                title = (track.get("title") or "Track").strip()
+                artist = (track.get("artist") or "").strip()
+                path = (track.get("path") or "").strip()
+                url = (track.get("url") or "").strip()
+                cover = (track.get("cover") or "").strip()
+                row = HistoryRow(
+                    title=title,
+                    artist=artist,
+                    path=path,
+                    url=url,
+                    cover_url=cover,
+                )
+                row.remove_label = "Remove from Playlist"
+                row.played = lambda r, t=track: self._play_playlist_track(t)
+                row.removed = lambda r, t=track, pid=playlist_id: self._remove_from_playlist(
+                    pid, t
+                )
+                row.playlist_menu = self._fill_add_to_playlist_menu
+                item = QListWidgetItem(self.PlaylistTracksList)
+                item.setSizeHint(row.sizeHint())
+                self.PlaylistTracksList.addItem(item)
+                self.PlaylistTracksList.setItemWidget(item, row)
+                self._ensure_row_cover(row, cover=cover, url=url, path=path, entry=track)
+        if hasattr(self, "playlistStack"):
+            self.playlistStack.setCurrentIndex(1)
+        if getattr(self, "_list_tab", 0) != 2:
+            self._set_list_tab(2)
+        QTimer.singleShot(0, self._sync_list_bottom_inset)
+
+    def _close_playlist_detail(self) -> None:
+        self._open_playlist_id = None
+        if hasattr(self, "playlistStack"):
+            self.playlistStack.setCurrentIndex(0)
+        self._render_playlists()
+
+    def _remove_from_playlist(self, playlist_id: str, track: dict) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None:
+            return
+        tracks = pl.get("tracks") or []
+        pl["tracks"] = [t for t in tracks if t is not track]
+        # Also match by path/url if identity was lost
+        if len(pl["tracks"]) == len(tracks):
+            path = (track.get("path") or "").casefold()
+            url = (track.get("url") or "").casefold()
+            pl["tracks"] = [
+                t
+                for t in tracks
+                if not (
+                    (path and (t.get("path") or "").casefold() == path)
+                    or (url and (t.get("url") or "").casefold() == url)
+                )
+            ]
+        pl["updated"] = int(time.time())
+        self._persist_playlists()
+        self._open_playlist_detail(playlist_id)
+
+    def _play_playlist_track(self, track: dict) -> None:
+        # Prefer matching History entry so the offline player index stays coherent.
+        path = (track.get("path") or "").strip()
+        url = (track.get("url") or "").strip()
+        for entry in getattr(self, "_history", []) or []:
+            if path and (entry.get("path") or "").strip() == path:
+                self._play_history_entry(entry)
+                return
+            if url and (entry.get("url") or "").strip() == url:
+                self._play_history_entry(entry)
+                return
+        # Synthesize a one-off history-like play
+        fake = {
+            "title": track.get("title") or "Track",
+            "artist": track.get("artist") or "",
+            "path": path,
+            "url": url,
+            "cover": track.get("cover") or "",
+            "ok": True,
+        }
+        if path and os.path.isfile(path):
+            self._play_history_entry(fake)
+        elif url:
+            self.set_status("Download this track first to play offline", "info")
+        else:
+            self.set_status("File missing for this playlist track", "error")
+
+    def _export_playlist_zip(self, playlist_id: str) -> None:
+        pl = self._playlist_by_id(playlist_id)
+        if pl is None:
+            return
+        tracks = pl.get("tracks") or []
+        files: list[tuple[str, str]] = []
+        for track in tracks:
+            path = (track.get("path") or "").strip()
+            if not path or not os.path.isfile(path):
+                # Try resolve via history / download folder
+                for entry in getattr(self, "_history", []) or []:
+                    if (entry.get("title") or "") == (track.get("title") or "") and (
+                        entry.get("artist") or ""
+                    ) == (track.get("artist") or ""):
+                        path = self._resolved_history_path(entry)
+                        break
+            if path and os.path.isfile(path):
+                files.append((path, os.path.basename(path)))
+        if not files:
+            self.set_status("No local files in this playlist to export", "error")
+            return
+        suggested = sanitize_filename(pl.get("name") or "playlist") + ".zip"
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Playlist",
+            os.path.join(os.path.expanduser("~"), "Desktop", suggested),
+            "ZIP archive (*.zip)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".zip"):
+            dest += ".zip"
+        try:
+            used_names: set[str] = set()
+            with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for src, name in files:
+                    base, ext = os.path.splitext(name)
+                    out_name = name
+                    n = 2
+                    while out_name.casefold() in used_names:
+                        out_name = f"{base} ({n}){ext}"
+                        n += 1
+                    used_names.add(out_name.casefold())
+                    zf.write(src, arcname=out_name)
+            self.set_status(f"Exported {len(files)} files → {os.path.basename(dest)}", "info")
+        except OSError as exc:
+            log.warning("playlist zip failed: %s", exc)
+            self.set_status(f"Export failed: {exc}", "error")
+
+    def _setup_offline_player(self) -> None:
+        self._media_player = None
+        self._audio_output = None
+        self._media_player_b = None
+        self._audio_output_b = None
+        bar = getattr(self, "PlayerBar", None)
+        if bar is None:
+            return
+        try:
+            from PyQt6.QtCore import QUrl
+            from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+        except Exception as exc:
+            log.warning("offline player unavailable: %s", exc)
+            bar.setEnabled(False)
+            return
+        self._media_player = QMediaPlayer(self)
+        self._audio_output = QAudioOutput(self)
+        self._media_player.setAudioOutput(self._audio_output)
+        self._audio_output.setVolume(1.0)
+        # Secondary deck for the 3-second soft switch crossfade.
+        self._media_player_b = QMediaPlayer(self)
+        self._audio_output_b = QAudioOutput(self)
+        self._media_player_b.setAudioOutput(self._audio_output_b)
+        self._audio_output_b.setVolume(0.0)
+        self._QUrl = QUrl
+        for deck in (self._media_player, self._media_player_b):
+            deck.positionChanged.connect(self._on_player_position)
+            deck.durationChanged.connect(self._on_player_duration)
+            deck.playbackStateChanged.connect(self._on_player_state)
+            deck.mediaStatusChanged.connect(self._on_player_media_status)
+        bar.play_toggled.connect(self._toggle_offline_playback)
+        bar.previous_clicked.connect(self._play_previous_history)
+        bar.next_clicked.connect(self._play_next_history)
+        bar.seek_requested.connect(self._seek_offline_player)
+        if hasattr(bar, "set_repeat_mode"):
+            bar.set_repeat_mode(self._repeat_mode)
+        if hasattr(bar, "set_soft_switch"):
+            bar.set_soft_switch(self._soft_switch)
+        if hasattr(bar, "repeat_mode_changed"):
+            bar.repeat_mode_changed.connect(self._on_repeat_mode_changed)
+        if hasattr(bar, "soft_switch_changed"):
+            bar.soft_switch_changed.connect(self._on_soft_switch_changed)
+        if hasattr(bar, "reveal_track_requested"):
+            bar.reveal_track_requested.connect(self._reveal_playing_history_track)
+        if hasattr(bar, "volume_changed"):
+            bar.volume_changed.connect(self._on_player_volume_changed)
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(50)
+        self._fade_timer.timeout.connect(self._tick_soft_crossfade)
+        self._primary_is_a = True
+
+    def _on_player_volume_changed(self, value: float) -> None:
+        vol = max(0.0, min(1.0, float(value)))
+        if self._audio_output is not None:
+            self._audio_output.setVolume(vol)
+        if self._audio_output_b is not None and not self._crossfade_active:
+            self._audio_output_b.setVolume(0.0)
+
+    def _play_history_entry(self, entry: dict) -> None:
+        if not isinstance(entry, dict) or entry not in self._history:
+            return
+        self._play_history_index(self._history.index(entry))
+
+    def _play_history_index(self, index: int, *, from_crossfade: bool = False) -> None:
+        if not self._history or index < 0 or index >= len(self._history):
+            return
+        entry = self._history[index]
+        path = self._resolved_history_path(entry)
+        if not path or not os.path.isfile(path):
+            self.set_status("File missing — re-download this track", "error")
+            return
+        player, audio_out, _sec, _sec_out = self._active_deck()
+        if player is None:
+            self.set_status("Player unavailable on this build", "error")
+            return
+        if not from_crossfade:
+            self._cancel_soft_crossfade()
+            if audio_out is not None:
+                audio_out.setVolume(1.0)
+        self._player_index = index
+        player.setSource(self._QUrl.fromLocalFile(path))
+        player.play()
+        if hasattr(self, "PlayerBar"):
+            self.PlayerBar.set_track(
+                (entry.get("title") or "Track").strip(),
+                (entry.get("artist") or "").strip(),
+            )
+            self.PlayerBar.set_playing(True)
+            self._apply_player_bar_cover(entry)
+        self._set_list_tab(1)
+        self._sync_history_playing_ui()
+        self.set_status(f"Playing · {(entry.get('title') or 'Track').strip()}", "info")
+
+    def _sync_history_playing_ui(self) -> None:
+        for i, row in enumerate(getattr(self, "_history_rows", []) or []):
+            row.set_playing(i == self._player_index)
+
+    def _toggle_offline_playback(self) -> None:
+        player, _out, secondary, _sec_out = self._active_deck()
+        if player is None:
+            return
+        from PyQt6.QtMultimedia import QMediaPlayer
+
+        if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            player.pause()
+            if secondary is not None:
+                secondary.pause()
+            return
+        if self._player_index < 0 and self._history:
+            self._play_history_index(0)
+            return
+        if player.source().isEmpty() and self._player_index >= 0:
+            self._play_history_index(self._player_index)
+            return
+        player.play()
+
+    def _play_previous_history(self) -> None:
+        if not self._history:
+            return
+        if self._player_index < 0:
+            self._play_history_index(0)
+            return
+        nxt = self._player_index - 1
+        if nxt < 0:
+            if self._repeat_mode == "off":
+                return
+            nxt = len(self._history) - 1
+        self._play_history_index(nxt)
+
+    def _play_next_history(self, *, respect_repeat_one: bool = False) -> None:
+        if not self._history:
+            return
+        if self._player_index < 0:
+            self._play_history_index(0)
+            return
+        # End-of-track (and soft-switch) honor repeat-one; the Next button always advances.
+        if respect_repeat_one and self._repeat_mode == "one":
+            self._play_history_index(self._player_index)
+            return
+        nxt = self._player_index + 1
+        if nxt >= len(self._history):
+            if self._repeat_mode == "off":
+                self._stop_offline_player()
+                return
+            nxt = 0
+        self._play_history_index(nxt)
+
+    def _seek_offline_player(self, ratio: float) -> None:
+        player, _out, _sec, _sec_out = self._active_deck()
+        if player is None:
+            return
+        duration = int(player.duration() or 0)
+        if duration <= 0:
+            return
+        self._cancel_soft_crossfade()
+        player.setPosition(int(max(0.0, min(1.0, ratio)) * duration))
+
+    def _on_player_position(self, pos: int) -> None:
+        player, _out, _sec, _sec_out = self._active_deck()
+        bar = getattr(self, "PlayerBar", None)
+        if player is None or bar is None:
+            return
+        # Ignore progress from the fading-out secondary deck.
+        if self.sender() not in (None, player):
+            return
+        duration = int(player.duration() or 0)
+        if duration > 0:
+            bar.set_progress(pos / duration)
+            if (
+                self._soft_switch
+                and not self._crossfade_active
+                and duration >= 6000
+                and (duration - pos) <= 3000
+                and (duration - pos) > 80
+            ):
+                self._start_soft_crossfade()
+
+    def _on_player_duration(self, _duration: int) -> None:
+        player, _out, _sec, _sec_out = self._active_deck()
+        self._on_player_position(int(player.position() if player else 0))
+
+    def _on_player_state(self, state) -> None:
+        bar = getattr(self, "PlayerBar", None)
+        if bar is None:
+            return
+        player, _out, _sec, _sec_out = self._active_deck()
+        if self.sender() not in (None, player):
+            return
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+
+            bar.set_playing(state == QMediaPlayer.PlaybackState.PlayingState)
+        except Exception:
+            pass
+
+    def _on_player_media_status(self, status) -> None:
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+
+            player, _out, _sec, _sec_out = self._active_deck()
+            if self.sender() not in (None, player):
+                return
+            if status != QMediaPlayer.MediaStatus.EndOfMedia:
+                return
+            if self._crossfade_active:
+                return
+            self._play_next_history(respect_repeat_one=True)
+        except Exception:
+            pass
+
+    def _on_repeat_mode_changed(self, mode: str) -> None:
+        mode = (mode or "list").strip().lower()
+        if mode not in ("off", "list", "one"):
+            mode = "list"
+        self._repeat_mode = mode
+        self._config["repeat_mode"] = mode
+        save_config(self._config)
+
+    def _on_soft_switch_changed(self, on: bool) -> None:
+        self._soft_switch = bool(on)
+        self._config["soft_switch"] = self._soft_switch
+        save_config(self._config)
+        if not self._soft_switch:
+            self._cancel_soft_crossfade()
+
+    def _next_history_index(self) -> int | None:
+        if not self._history or self._player_index < 0:
+            return None
+        if self._repeat_mode == "one":
+            return self._player_index
+        nxt = self._player_index + 1
+        if nxt >= len(self._history):
+            if self._repeat_mode == "off":
+                return None
+            nxt = 0
+        return nxt
+
+    def _active_deck(self):
+        """Return (player, audio_out, other_player, other_audio) for the current primary."""
+        if getattr(self, "_primary_is_a", True):
+            return (
+                self._media_player,
+                self._audio_output,
+                self._media_player_b,
+                self._audio_output_b,
+            )
+        return (
+            self._media_player_b,
+            self._audio_output_b,
+            self._media_player,
+            self._audio_output,
+        )
+
+    def _start_soft_crossfade(self) -> None:
+        if self._crossfade_active or self._media_player_b is None:
+            return
+        nxt = self._next_history_index()
+        if nxt is None:
+            return
+        entry = self._history[nxt]
+        path = self._resolved_history_path(entry)
+        if not path or not os.path.isfile(path):
+            return
+        _primary, _prim_out, secondary, sec_out = self._active_deck()
+        if secondary is None or sec_out is None:
+            return
+        self._crossfade_active = True
+        self._crossfade_next_index = nxt
+        self._crossfade_step = 0
+        self._crossfade_steps = 60  # ~3s at 50ms
+        secondary.setSource(self._QUrl.fromLocalFile(path))
+        sec_out.setVolume(0.0)
+        secondary.play()
+        if self._fade_timer is not None:
+            self._fade_timer.start()
+
+    def _tick_soft_crossfade(self) -> None:
+        if not self._crossfade_active:
+            if self._fade_timer is not None:
+                self._fade_timer.stop()
+            return
+        self._crossfade_step += 1
+        t = min(1.0, self._crossfade_step / max(1, self._crossfade_steps))
+        _primary, prim_out, _secondary, sec_out = self._active_deck()
+        if prim_out is not None:
+            prim_out.setVolume(max(0.0, 1.0 - t))
+        if sec_out is not None:
+            sec_out.setVolume(min(1.0, t))
+        if t < 1.0:
+            return
+        self._finish_soft_crossfade()
+
+    def _finish_soft_crossfade(self) -> None:
+        if self._fade_timer is not None:
+            self._fade_timer.stop()
+        nxt = getattr(self, "_crossfade_next_index", None)
+        primary, prim_out, _secondary, sec_out = self._active_deck()
+        if primary is not None:
+            primary.stop()
+            try:
+                primary.setSource(self._QUrl())
+            except Exception:
+                pass
+        if prim_out is not None:
+            prim_out.setVolume(0.0)
+        if sec_out is not None:
+            sec_out.setVolume(1.0)
+        # Secondary becomes the new primary; both decks already share handlers.
+        self._primary_is_a = not getattr(self, "_primary_is_a", True)
+        self._crossfade_active = False
+        if nxt is not None and 0 <= nxt < len(self._history):
+            entry = self._history[nxt]
+            self._player_index = nxt
+            if hasattr(self, "PlayerBar"):
+                self.PlayerBar.set_track(
+                    (entry.get("title") or "Track").strip(),
+                    (entry.get("artist") or "").strip(),
+                )
+                self.PlayerBar.set_playing(True)
+                self._apply_player_bar_cover(entry)
+            self._sync_history_playing_ui()
+
+    def _cancel_soft_crossfade(self) -> None:
+        if self._fade_timer is not None:
+            self._fade_timer.stop()
+        was = self._crossfade_active
+        self._crossfade_active = False
+        _primary, prim_out, secondary, sec_out = self._active_deck()
+        if secondary is not None and was:
+            secondary.stop()
+            try:
+                secondary.setSource(self._QUrl())
+            except Exception:
+                pass
+        if prim_out is not None:
+            prim_out.setVolume(1.0)
+        if sec_out is not None:
+            sec_out.setVolume(0.0)
+
+    def _stop_offline_player(self) -> None:
+        self._player_index = -1
+        self._cancel_soft_crossfade()
+        for deck in (self._media_player, self._media_player_b):
+            if deck is None:
+                continue
+            deck.stop()
+            try:
+                deck.setSource(self._QUrl())
+            except Exception:
+                pass
+        self._primary_is_a = True
+        if self._audio_output is not None:
+            self._audio_output.setVolume(1.0)
+        if self._audio_output_b is not None:
+            self._audio_output_b.setVolume(0.0)
+        bar = getattr(self, "PlayerBar", None)
+        if bar is not None:
+            bar.set_playing(False)
+            bar.set_progress(0)
+            bar.set_track("Nothing playing", "Pick a track from History")
+        self._sync_history_playing_ui()
+
+    def _ensure_row_cover(
+        self,
+        row,
+        *,
+        cover: str = "",
+        url: str = "",
+        path: str = "",
+        entry: dict | None = None,
+    ) -> None:
+        """Load cover for every list row — disk cache, URL, embedded tags, or Spotify."""
+        cover = (cover or "").strip()
+        url = (url or "").strip()
+        path = (path or "").strip()
+        store = getattr(self, "_cover_store", None)
+
+        # 1) Explicit cover ref / URL (memory+disk first).
+        if cover:
+            self._apply_row_cover(row, cover)
+            if getattr(row, "has_cover", lambda: False)():
+                return
+            # Fall through: try file/URL sources if cached image missing.
+
+        # 2) Disk cache keyed by local file path (survives relaunches).
+        if path and store is not None and not getattr(row, "has_cover", lambda: False)():
+            cached = store.get_path(path)
+            if cached is not None and not cached.isNull():
+                ref = f"cache:{CoverCache.key_for_path(path)}"
+                row.set_cover_url(ref)
+                row.set_cover_image(cached)
+                if entry is not None and not (entry.get("cover") or "").strip():
+                    entry["cover"] = ref
+                return
+
+        # 3) Embedded tags from the audio file.
+        if path and os.path.isfile(path) and not getattr(row, "has_cover", lambda: False)():
+            self._enqueue_cover_job(
+                ("embedded", path),
+                lambda: self._load_embedded_cover(row, path, entry=entry),
+            )
+
+        # 4) Spotify oEmbed / embed API when we have a track URL.
+        if url and not getattr(row, "has_cover", lambda: False)():
+            self._enqueue_cover_job(
+                ("spotify", url),
+                lambda: self._fetch_spotify_cover_for_row(row, url, entry=entry),
+            )
+
+    def _enqueue_cover_job(self, key, fn) -> None:
+        """Limit concurrent cover workers so folder imports don't drop art."""
+        key_s = str(key)
+        inflight = getattr(self, "_cover_fetch_inflight", None)
+        if inflight is None:
+            fn()
+            return
+        if key_s in inflight:
+            return
+        q = getattr(self, "_cover_job_q", None)
+        if q is None:
+            fn()
+            return
+        q.append((key_s, fn))
+        self._pump_cover_jobs()
+
+    def _pump_cover_jobs(self) -> None:
+        q = getattr(self, "_cover_job_q", None)
+        if q is None:
+            return
+        while self._cover_jobs_active < self._cover_jobs_max and q:
+            key_s, fn = q.popleft()
+            if key_s in self._cover_fetch_inflight:
+                continue
+            self._cover_fetch_inflight.add(key_s)
+            self._cover_jobs_active += 1
+
+            def _run(job=fn, job_key=key_s):
+                try:
+                    job()
+                finally:
+                    def _done():
+                        self._cover_fetch_inflight.discard(job_key)
+                        self._cover_jobs_active = max(0, self._cover_jobs_active - 1)
+                        self._pump_cover_jobs()
+
+                    QTimer.singleShot(0, _done)
+
+            threading.Thread(target=_run, daemon=True).start()
+
+    def _fetch_spotify_cover_for_row(self, row, url: str, entry: dict | None = None) -> None:
+        """Resolve Spotify track/playlist/album art for a queue or history row."""
+        try:
+            url_type, item_id = detect_spotify_url_type(url)
+        except ValueError:
+            return
+        if not item_id or url_type == "unknown":
+            return
+        spotify_url = url
+        store = getattr(self, "_cover_store", None)
+
+        def _worker(kind=url_type, oid=item_id, target=row, hist=entry, link=spotify_url):
+            cover = ""
+            title = ""
+            artists = ""
+            try:
+                # oEmbed is light and returns a reliable thumbnail for any Spotify URL.
+                try:
+                    resp = requests.get(
+                        "https://open.spotify.com/oembed",
+                        params={"url": link},
+                        timeout=10,
+                        headers={"User-Agent": "Mozilla/5.0"},
+                    )
+                    if resp.ok:
+                        data = resp.json()
+                        cover = (data.get("thumbnail_url") or "").strip()
+                        title = (data.get("title") or "").strip()
+                except Exception:
+                    pass
+                if not cover:
+                    from spotifydown_api import SpotifyEmbedAPI
+
+                    api = SpotifyEmbedAPI()
+                    if kind == "track":
+                        info = api.get_track(oid)
+                        cover = (getattr(info, "cover_url", None) or "") or ""
+                        title = title or (
+                            (getattr(info, "title", None) or getattr(info, "name", None) or "")
+                            or ""
+                        )
+                        artists = getattr(info, "artists", None) or ""
+                        if isinstance(artists, (list, tuple)):
+                            artists = ", ".join(str(a) for a in artists if a)
+                    elif kind in ("playlist", "album"):
+                        meta = api.get_playlist_metadata(oid, content_type=kind)
+                        cover = (getattr(meta, "cover_url", None) or "") or ""
+            except Exception as exc:
+                log.debug("cover fetch for %s failed: %s", link, exc)
+                return
+            cover = (cover or "").strip()
+            if title and hasattr(target, "title") and not (target.title or "").strip():
+                target.title = title
+
+                def _set_title(t=title, r=target):
+                    if hasattr(r, "_title"):
+                        r._title.setText(t)
+
+                QTimer.singleShot(0, _set_title)
+            if artists and hasattr(target, "artist") and not (target.artist or "").strip():
+                target.artist = str(artists)
+
+                def _set_artist(a=str(artists), r=target):
+                    if hasattr(r, "_sub"):
+                        r._sub.setText(a or "Downloaded")
+
+                QTimer.singleShot(0, _set_artist)
+            if not cover:
+                return
+            # Prefetch bytes into disk cache on this worker when possible.
+            image = None
+            if store is not None:
+                image = store.get_url(cover)
+                if image is None:
+                    try:
+                        resp = requests.get(cover, timeout=8)
+                        if resp.ok:
+                            image = QImage()
+                            if image.loadFromData(resp.content):
+                                store.put_url(cover, image)
+                            else:
+                                image = None
+                    except Exception:
+                        image = None
+
+            def _apply():
+                if getattr(target, "has_cover", lambda: False)():
+                    return
+                if image is not None and not image.isNull():
+                    target.set_cover_url(cover)
+                    target.set_cover_image(image)
+                else:
+                    self._apply_row_cover(target, cover)
+                if hist is not None:
+                    if (hist.get("cover") or "") != cover:
+                        hist["cover"] = cover
+                        self._schedule_persist_history()
+                elif hasattr(target, "url"):
+                    self._persist_queue()
+
+            QTimer.singleShot(0, _apply)
+
+        _worker()
+
+    def _reveal_playing_history_track(self) -> None:
+        """Scroll History to the track currently in the offline player."""
+        if self._player_index < 0 or not self._history:
+            return
+        self._set_list_tab(1)
+        if not hasattr(self, "HistoryList"):
+            return
+        item = self.HistoryList.item(self._player_index)
+        if item is None:
+            return
+        self.HistoryList.setCurrentItem(item)
+        self.HistoryList.scrollToItem(
+            item, self.HistoryList.ScrollHint.PositionAtCenter
+        )
+
+    def _load_embedded_cover(self, row, path: str, entry: dict | None = None) -> None:
+        """Pull cover art from the local file; persist into disk cover cache."""
+        try:
+            from mutagen import File as MutagenFile
+            from mutagen.flac import FLAC
+            from mutagen.id3 import ID3
+            from mutagen.mp4 import MP4
+        except Exception:
+            return
+
+        p = path
+        target = row
+        hist = entry
+        store = getattr(self, "_cover_store", None)
+
+        # Already cached on disk?
+        if store is not None:
+            cached = store.get_path(p)
+            if cached is not None and not cached.isNull():
+                ref = f"cache:{CoverCache.key_for_path(p)}"
+
+                def _apply_cached():
+                    if not target.has_cover():
+                        target.set_cover_url(ref)
+                        target.set_cover_image(cached)
+                    if hist is not None and not (hist.get("cover") or "").strip():
+                        hist["cover"] = ref
+                        self._persist_history()
+
+                QTimer.singleShot(0, _apply_cached)
+                return
+
+        data = None
+        try:
+            audio = MutagenFile(p)
+            if audio is not None:
+                if isinstance(audio, MP4) and audio.tags and "covr" in audio.tags:
+                    data = bytes(audio.tags["covr"][0])
+                elif isinstance(audio, FLAC) and audio.pictures:
+                    data = audio.pictures[0].data
+                elif getattr(audio, "pictures", None):
+                    try:
+                        data = audio.pictures[0].data
+                    except Exception:
+                        pass
+            if data is None:
+                try:
+                    id3 = ID3(p)
+                    for key in id3.keys():
+                        if str(key).startswith("APIC"):
+                            data = id3[key].data
+                            break
+                except Exception:
+                    pass
+            if data is None:
+                # OGG / opus picture block via mutagen File tags
+                try:
+                    audio2 = MutagenFile(p)
+                    tags = getattr(audio2, "tags", None) or {}
+                    if hasattr(tags, "get"):
+                        pics = tags.get("metadata_block_picture") or tags.get("COVERART")
+                        if pics:
+                            import base64
+
+                            from mutagen.flac import Picture
+
+                            raw = pics[0]
+                            if isinstance(raw, str):
+                                raw = base64.b64decode(raw)
+                            try:
+                                data = Picture(raw).data
+                            except Exception:
+                                data = raw if isinstance(raw, (bytes, bytearray)) else None
+                except Exception:
+                    pass
+        except Exception:
+            return
+        if not data:
+            return
+        image = QImage()
+        if not image.loadFromData(data):
+            return
+        ref = ""
+        if store is not None:
+            ref = store.put_path(p, image)
+        else:
+            key = f"embedded:{os.path.abspath(p)}"
+            self._cover_cache[key] = image
+            ref = key
+
+        def _apply():
+            if not target.has_cover():
+                target.set_cover_url(ref)
+                target.set_cover_image(image)
+            if hist is not None and (hist.get("cover") or "") != ref:
+                hist["cover"] = ref
+                self._schedule_persist_history()
+
+        QTimer.singleShot(0, _apply)
+
+    def _schedule_persist_history(self) -> None:
+        """Debounce history.json writes while many covers resolve at once."""
+        timer = getattr(self, "_history_persist_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(750)
+            timer.timeout.connect(self._persist_history)
+            self._history_persist_timer = timer
+        timer.start()
+
+    def _resolved_history_path(self, entry: dict) -> str:
+        """Return a playable path, smart-matching the download folder by name when needed."""
+        if not isinstance(entry, dict):
+            return ""
+        path = (entry.get("path") or "").strip()
+        if path and os.path.isfile(path):
+            return path
+        found = self._find_file_in_download_folder(
+            title=(entry.get("title") or "").strip(),
+            artist=(entry.get("artist") or "").strip(),
+        )
+        if found:
+            entry["path"] = found
+            self._persist_history()
+            # Keep the matching HistoryRow.path in sync for tooltips / play.
+            for row in getattr(self, "_history_rows", []) or []:
+                if row is None:
+                    continue
+                same_title = (getattr(row, "title", "") or "").strip() == (entry.get("title") or "").strip()
+                same_artist = (getattr(row, "artist", "") or "").strip() == (entry.get("artist") or "").strip()
+                if same_title and same_artist:
+                    row.path = found
+                    break
+            return found
+        return path
+
+    def _find_file_in_download_folder(self, title: str, artist: str = "") -> str:
+        root = (getattr(self, "download_path", None) or "").strip()
+        if not root or not os.path.isdir(root):
+            return ""
+        title_cf = title.casefold().strip()
+        artist_cf = artist.casefold().strip()
+        if not title_cf:
+            return ""
+        exts = {".mp3", ".m4a", ".flac", ".opus", ".wav", ".ogg"}
+        # Prefer exact stem matches for common Shazify naming patterns.
+        wanted = []
+        if artist_cf:
+            wanted.extend(
+                [
+                    f"{title_cf} - {artist_cf}",
+                    f"{artist_cf} - {title_cf}",
+                ]
+            )
+        wanted.append(title_cf)
+
+        def _strip_prefix(stem: str) -> str:
+            # "01. Song - Artist" → "Song - Artist"
+            if len(stem) > 4 and stem[0:2].isdigit() and stem[2:4] in (". ", "- "):
+                return stem[4:].strip()
+            return stem
+
+        best = ""
+        best_score = -1
+        for dirpath, _dirs, files in os.walk(root):
+            for name in files:
+                stem, ext = os.path.splitext(name)
+                if ext.casefold() not in exts:
+                    continue
+                stem_cf = stem.casefold().strip()
+                bare = _strip_prefix(stem_cf)
+                score = -1
+                for i, key in enumerate(wanted):
+                    if bare == key or stem_cf == key:
+                        score = 100 - i
+                        break
+                    if key and key in bare:
+                        score = max(score, 40 - i)
+                if score > best_score:
+                    best_score = score
+                    best = os.path.join(dirpath, name)
+                    if score >= 100:
+                        return best
+        return best if best_score >= 40 else ""
+
+    def _bootstrap_library_from_folder(self) -> None:
+        """Kick off off-thread folder scan; UI stays responsive during iCloud I/O."""
+        root = (getattr(self, "download_path", None) or "").strip()
+        if not root or not os.path.isdir(root):
+            return
+        alive = getattr(self, "_library_boot_thread", None)
+        if alive is not None and alive.isRunning():
+            return
+        thread = LibraryBootstrapThread(
+            root,
+            list(getattr(self, "_history", []) or []),
+            self._title_artist_from_filename,
+            parent=self,
+        )
+        thread.finished_ok.connect(self._on_library_bootstrap_done)
+        thread.finished.connect(thread.deleteLater)
+        self._library_boot_thread = thread
+        self._active_threads.append(thread)
+        thread.start()
+
+    @pyqtSlot(object)
+    def _on_library_bootstrap_done(self, payload: object) -> None:
+        data = payload if isinstance(payload, dict) else {}
+        changed = False
+        for idx, path in data.get("resolved") or []:
+            try:
+                i = int(idx)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(self._history) and path:
+                if (self._history[i].get("path") or "") != path:
+                    self._history[i]["path"] = path
+                    changed = True
+        discovered = [e for e in (data.get("discovered") or []) if isinstance(e, dict)]
+        added = int(data.get("added") or 0)
+        if discovered:
+            merged = discovered + list(getattr(self, "_history", []) or [])
+            self._history = merged[:200]
+            changed = True
+        if changed:
+            self._persist_history()
+            self._render_history()
+            if hasattr(self, "homeView"):
+                with contextlib.suppress(Exception):
+                    self._refresh_home_view()
+        if added:
+            # Stay on current view — don't yank the user into History on launch.
+            self.set_status(f"Loaded {added} tracks from download folder", "success")
+        thread = getattr(self, "_library_boot_thread", None)
+        if thread is not None and thread in getattr(self, "_active_threads", []):
+            with contextlib.suppress(ValueError):
+                self._active_threads.remove(thread)
+        self._library_boot_thread = None
+
+    def _resolve_history_paths(self, *, quiet: bool = False) -> None:
+        """When a download folder is set, refresh missing History paths by filename."""
+        if not getattr(self, "_history", None):
+            return
+        # Prefer the one-shot background bootstrap; keep sync path for rare callers.
+        root = (getattr(self, "download_path", None) or "").strip()
+        if root and os.path.isdir(root):
+            self._bootstrap_library_from_folder()
+            if not quiet:
+                self.set_status("Refreshing library from download folder…", "info")
+            return
+        changed = False
+        for entry in self._history:
+            path = (entry.get("path") or "").strip()
+            if path and os.path.isfile(path):
+                continue
+            found = self._find_file_in_download_folder(
+                title=(entry.get("title") or "").strip(),
+                artist=(entry.get("artist") or "").strip(),
+            )
+            if found and found != path:
+                entry["path"] = found
+                changed = True
+        if changed:
+            self._persist_history()
+            self._render_history()
+            if not quiet:
+                self.set_status("Updated History paths from download folder", "success")
+
+    def _import_folder_library(self, root: str | None = None) -> int:
+        """Scan the download folder into History (async; returns 0 immediately)."""
+        if root:
+            self.download_path = root
+        self._bootstrap_library_from_folder()
+        return 0
+
+    @staticmethod
+    def _title_artist_from_filename(stem: str) -> tuple[str, str]:
+        name = (stem or "").strip()
+        # Strip leading track numbers: "01. Song" / "01 - Song"
+        if len(name) > 4 and name[0:2].isdigit() and name[2:4] in (". ", "- ", "_ "):
+            name = name[4:].strip()
+        for sep in (" - ", " – ", " — "):
+            if sep in name:
+                left, right = name.split(sep, 1)
+                left, right = left.strip(), right.strip()
+                if left and right:
+                    # Heuristic: "Song - Artist" is Shazify default; "Artist - Song" also common.
+                    return left, right
+        return name, ""
 
     def _row_for_url(self, url: str):
         for row in self._link_rows:
@@ -5542,10 +7879,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         return None
 
     def show_preview(self, checked: bool):
+        checked = bool(checked)
         self.preview_panel.set_open(checked)
-        # Widen the frameless window so the side drawer is actually visible
-        width = WINDOW_W + (PREVIEW_EXTRA_W if checked else 0)
-        self.setFixedWidth(width)
+        host = getattr(self, "previewHost", None)
+        divider = getattr(self, "previewDivider", None)
+        if host is not None:
+            host.setVisible(checked)
+        if divider is not None:
+            divider.setVisible(checked)
         self._remember_show_preview(checked)
         if checked:
             live = getattr(self, "_live_now_playing", None) or {}
@@ -5918,12 +8259,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             avail = target.availableGeometry()
             qt_btn_bottom = full.y() + int(from_top)
 
-            # Ensure we know our size before placing
-            self.adjustSize()
+            # Use current geometry — adjustSize() collapses the glass shell.
             fg = self.frameGeometry()
             w, h = fg.width(), fg.height()
             if w < 100 or h < 100:
-                w, h = self.width(), self.height()
+                w, h = max(self.width(), WINDOW_MIN_W), max(self.height(), WINDOW_MIN_H)
             x = int(btn_center_x - w / 2)
             y = int(qt_btn_bottom + 8)
             x = max(avail.left() + 6, min(x, avail.right() - w - 6))
@@ -5955,14 +8295,22 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if getattr(self, "_tray", None) is not None or getattr(self, "_status_item", None):
             self.hide()
             return
-        self.showMinimized()
+        # Status item is installed async — never showMinimized (blank chrome window).
+        # Retry briefly; if tray never appears, stay visible rather than a dead dock tile.
+        pending = int(getattr(self, "_hide_to_tray_tries", 0) or 0)
+        if pending < 8:
+            self._hide_to_tray_tries = pending + 1
+            QTimer.singleShot(120, self.hide_to_tray)
+            return
+        self._hide_to_tray_tries = 0
+        self.hide()
 
     def restore_from_tray(self):
-        self._position_window_under_status_item()
+        self._hide_to_tray_tries = 0
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        # Re-anchor after show — frame size is final then
+        # Re-anchor after show — frame size is final then (avoid adjustSize collapse).
         QTimer.singleShot(0, self._position_window_under_status_item)
         with contextlib.suppress(Exception):
             from AppKit import NSApp
@@ -5971,16 +8319,62 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # Refresh now-playing the moment the card opens
         QTimer.singleShot(0, self._poll_now_playing_for_preview)
 
-    def changeEvent(self, event):
-        menubar = getattr(self, "_tray", None) is not None or getattr(self, "_status_item", None)
-        if (
-            event.type() == event.Type.WindowStateChange
-            and self.isMinimized()
-            and menubar
-        ):
-            QTimer.singleShot(0, self.hide_to_tray)
-            event.accept()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_list_bottom_inset()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._sync_list_bottom_inset)
+        if sys.platform == "darwin":
+            QTimer.singleShot(0, self._apply_black_titlebar)
+
+    def _apply_black_titlebar(self) -> None:
+        """Native frame/titlebar matches page black — no grey macOS chrome strip."""
+        from shazify_ui import BG_PAGE
+
+        try:
+            from PyQt6.QtGui import QColor, QPalette
+
+            pal = self.palette()
+            ink = QColor(BG_PAGE)
+            pal.setColor(QPalette.ColorRole.Window, ink)
+            pal.setColor(QPalette.ColorRole.Base, ink)
+            self.setPalette(pal)
+            # Keep fill behind titlebar / resize edges black.
+            sheet = self.styleSheet() or ""
+            if "QMainWindow{background:" not in sheet.replace(" ", ""):
+                self.setStyleSheet(sheet + f"\nQMainWindow{{background:{BG_PAGE};}}")
+        except Exception as exc:
+            log.debug("qt black chrome skipped: %s", exc)
+
+        if sys.platform != "darwin":
             return
+        try:
+            import objc
+            from AppKit import NSAppearance, NSAppearanceNameDarkAqua, NSColor
+
+            view = objc.objc_object(c_void_p=int(self.winId()))
+            ns_win = view.window()
+            if ns_win is None:
+                return
+            ns_win.setAppearance_(
+                NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua)
+            )
+            # Same ink as BG_PAGE (#070707)
+            ns_win.setBackgroundColor_(
+                NSColor.colorWithSRGBRed_green_blue_alpha_(
+                    7.0 / 255.0, 7.0 / 255.0, 7.0 / 255.0, 1.0
+                )
+            )
+            # Titlebar draws with window background instead of system grey.
+            if hasattr(ns_win, "setTitlebarAppearsTransparent_"):
+                ns_win.setTitlebarAppearsTransparent_(True)
+        except Exception as exc:
+            log.debug("macos black titlebar skipped: %s", exc)
+
+    def changeEvent(self, event):
+        # Minimize stays minimize (native yellow traffic light / taskbar).
         super().changeEvent(event)
 
     def closeEvent(self, event):
@@ -5997,6 +8391,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         # returns and the atexit session-end runs; sys.exit() inside a slot
         # raised SystemExit into qt's excepthook and logged a false crash
         self._force_quit = True
+        filt = getattr(self, "_windows_hotkey_filter", None)
+        if filt is not None:
+            with contextlib.suppress(Exception):
+                filt.unregister()
+            app = QApplication.instance()
+            if app is not None:
+                with contextlib.suppress(Exception):
+                    app.removeNativeEventFilter(filt)
+            self._windows_hotkey_filter = None
         with contextlib.suppress(Exception):
             if getattr(self, "_status_item", None) is not None:
                 from AppKit import NSStatusBar
@@ -6099,25 +8502,34 @@ if __name__ == "__main__":
     # on ControlCenter's blocked list (oMLX / Maccy reports).
     Screen = MainWindow()
     _gui_window["win"] = Screen
-    Screen.setFixedHeight(WINDOW_H)
-    Screen.setFixedWidth(WINDOW_W)
-    Screen.setWindowFlags(Qt.WindowType.FramelessWindowHint)
-    Screen.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    Screen.setMinimumSize(WINDOW_MIN_W, WINDOW_MIN_H)
+    Screen.resize(WINDOW_W, WINDOW_H)
+    # Native window chrome: full resize + minimize/maximize (Apple-like).
+    Screen.setWindowFlags(
+        Qt.WindowType.Window
+        | Qt.WindowType.WindowTitleHint
+        | Qt.WindowType.WindowSystemMenuHint
+        | Qt.WindowType.WindowMinMaxButtonsHint
+        | Qt.WindowType.WindowCloseButtonHint
+    )
+    # Do NOT replace setupUi stylesheet — that wiped the whole glass shell and
+    # left a blank dark window. Only append a window chrome fill if missing.
+    from shazify_ui import BG_PAGE as _BG_PAGE
 
-    def _switch_to_accessory():
-        with contextlib.suppress(Exception):
-            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
-
-            NSApplication.sharedApplication().setActivationPolicy_(
-                NSApplicationActivationPolicyAccessory
-            )
-
-    QTimer.singleShot(300, _switch_to_accessory)
+    if "QMainWindow{background:" not in (Screen.styleSheet() or "").replace(" ", ""):
+        Screen.setStyleSheet(
+            (Screen.styleSheet() or "") + f"\nQMainWindow{{background:{_BG_PAGE};}}"
+        )
+    QTimer.singleShot(0, Screen._apply_black_titlebar)
     # Spotify-style: live in the menu bar; click the icon to open under it.
-    # Pass --show to open the card immediately (useful for debugging).
+    # Pass --show / SHAZIFY_SHOW=1 to open immediately (source polish default).
+    # Without a status item yet, hide_to_tray used to showMinimized() → blank dock window.
     start_shown = "--show" in sys.argv or os.environ.get("SHAZIFY_SHOW") == "1"
-    if start_shown:
+    if start_shown or os.environ.get("SHAZIFY_DEV") == "1":
         Screen.show()
+        Screen.raise_()
+        Screen.activateWindow()
     else:
-        Screen.hide_to_tray()
+        # Defer park-to-menu-bar until tray/status item exists (see hide_to_tray).
+        QTimer.singleShot(0, Screen.hide_to_tray)
     sys.exit(app.exec())
