@@ -2347,6 +2347,41 @@ class TestMainWindowInteractions:
         hostile_palette()
         assert launch_and_look() == before
 
+    def test_folders_tab_stays_dark_on_a_light_os_theme(self, qapp):
+        """FoldersList was left out of the transparent list stylesheet, so
+        Windows light mode painted the tab white while the rest of the app
+        stayed dark."""
+        from PyQt6.QtGui import QColor, QPalette
+
+        import Spotify_Downloader as sd
+
+        original = qapp.palette()
+        light = QPalette(original)
+        light.setColor(QPalette.ColorRole.Window, QColor("#ffffff"))
+        light.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+        qapp.setPalette(light)
+        win = None
+        try:
+            win = sd.MainWindow()
+            win.show()
+            win._navigate_app("folders", list_tab=2)
+            qapp.processEvents()
+            img = win.FoldersList.viewport().grab().toImage()
+            dark = 0
+            total = 0
+            for y in range(0, img.height(), 8):
+                for x in range(0, img.width(), 8):
+                    total += 1
+                    if img.pixelColor(x, y).lightness() < 90:
+                        dark += 1
+            assert total and dark / total > 0.55, (
+                f"Folders tab should stay dark, dark_ratio={dark / max(total, 1):.2f}"
+            )
+        finally:
+            if win is not None:
+                win.close()
+            qapp.setPalette(original)
+
     def test_a_long_status_wraps_inside_the_banner(self, qapp):
         """Long status lines used to elide mid-word; the banner wraps and stays on the card."""
         import Spotify_Downloader as sd
@@ -4354,6 +4389,42 @@ class TestSettingsDialog:
         assert not dlg._sample_rate_cb.isEnabled()
         dlg._format_cb.setCurrentText("flac")
         assert dlg._sample_rate_cb.isEnabled()
+
+    def test_settings_page_stays_dark_on_a_light_os_theme(self, qapp):
+        """Windows light mode used to paint the Settings scroll viewport white
+        while labels stayed the dark-theme greys, so the page no longer matched
+        the app."""
+        from PyQt6.QtGui import QColor, QPalette
+
+        from Spotify_Downloader import SettingsDialog
+
+        original = qapp.palette()
+        light = QPalette(original)
+        light.setColor(QPalette.ColorRole.Window, QColor("#ffffff"))
+        light.setColor(QPalette.ColorRole.Base, QColor("#ffffff"))
+        light.setColor(QPalette.ColorRole.Button, QColor("#f0f0f0"))
+        qapp.setPalette(light)
+        dlg = None
+        try:
+            dlg = SettingsDialog(None, {}, as_page=True)
+            dlg.resize(720, 520)
+            dlg.show()
+            qapp.processEvents()
+            img = dlg._scroll.viewport().grab().toImage()
+            dark = 0
+            total = 0
+            for y in range(0, img.height(), 8):
+                for x in range(0, img.width(), 8):
+                    total += 1
+                    if img.pixelColor(x, y).lightness() < 90:
+                        dark += 1
+            assert total and dark / total > 0.55, (
+                f"settings viewport should stay dark, dark_ratio={dark / max(total, 1):.2f}"
+            )
+        finally:
+            if dlg is not None:
+                dlg.close()
+            qapp.setPalette(original)
 
 
 class TestLogging:

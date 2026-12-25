@@ -74,23 +74,27 @@ class Ui_MainWindow(object):
             QLabel#sectionSub {{ color: {TEXT_SECONDARY}; }}
             QLabel#playlistDetailTitle {{ color: {TEXT_PRIMARY}; }}
             QListWidget#HistoryList, QListWidget#QueueList,
+            QListWidget#FoldersList,
             QListWidget#PlaylistList, QListWidget#PlaylistTracksList,
             QListWidget#HomeRecentList {{
                 background: transparent; border: none; outline: none;
                 color: {TEXT_PRIMARY}; padding: 2px;
             }}
             QListWidget#HistoryList::item, QListWidget#QueueList::item,
+            QListWidget#FoldersList::item,
             QListWidget#PlaylistList::item, QListWidget#PlaylistTracksList::item,
             QListWidget#HomeRecentList::item {{
                 background: transparent; border: none; margin: 0; padding: 0;
             }}
             QListWidget#HistoryList::item:selected,
             QListWidget#QueueList::item:selected,
+            QListWidget#FoldersList::item:selected,
             QListWidget#PlaylistList::item:selected,
             QListWidget#PlaylistTracksList::item:selected,
             QListWidget#HomeRecentList::item:selected,
             QListWidget#HistoryList::item:hover,
             QListWidget#QueueList::item:hover,
+            QListWidget#FoldersList::item:hover,
             QListWidget#PlaylistList::item:hover,
             QListWidget#PlaylistTracksList::item:hover,
             QListWidget#HomeRecentList::item:hover {{

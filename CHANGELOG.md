@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Windows Auto-download** no longer reopens the folder picker on every now-playing poll when no download folder was saved; Auto uses Music/Shazify, and asks at most once if that path is not writable.
+- **Settings page** no longer picks up the Windows light palette: the scroll area stays on the same dark glass fill as the rest of the app.
+- **Folders tab** list now uses the same transparent dark styling as Queue and Downloads, instead of the Windows light list background.
 
 ## [2.12.4] - 2026-12-09
 

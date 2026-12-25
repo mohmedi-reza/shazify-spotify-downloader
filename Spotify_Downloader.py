@@ -3396,7 +3396,9 @@ class SettingsDialog(QDialog):
             f"QPushButton{{background:rgba(255,255,255,0.10);color:{TEXT_PRIMARY};"
             f"border:none;border-radius:{RADIUS_CONTROL}px;padding:8px 16px;}}"
             f"QPushButton:hover{{background:rgba(255,255,255,0.16);}}"
-            f"QScrollArea{{background:transparent;border:none;}}"
+            f"QScrollArea{{background:{bg};border:none;}}"
+            f"QWidget#settingsRows{{background:{bg};}}"
+            f"QFrame#settingsRow{{background:transparent;border:none;}}"
         )
 
         # --- controls (titles left; painted ToggleSwitch, no QSS indicator) ---
@@ -3635,6 +3637,8 @@ class SettingsDialog(QDialog):
         def _setting_row(title: str, subtitle: str, control) -> QFrame:
             container = QFrame()
             container.setObjectName("settingsRow")
+            container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            container.setAutoFillBackground(False)
             box = QHBoxLayout(container)
             box.setContentsMargins(0, SPACE_MD, 0, SPACE_MD)
             box.setSpacing(SPACE_LG)
@@ -3653,6 +3657,8 @@ class SettingsDialog(QDialog):
                 text_col.addWidget(hint)
             box.addLayout(text_col, 1)
             ctrl_wrap = QWidget()
+            ctrl_wrap.setAutoFillBackground(False)
+            ctrl_wrap.setStyleSheet("background:transparent;")
             ctrl_lay = QHBoxLayout(ctrl_wrap)
             ctrl_lay.setContentsMargins(0, 0, 0, 0)
             ctrl_lay.setSpacing(0)
@@ -3668,6 +3674,8 @@ class SettingsDialog(QDialog):
 
         def _section_header(title: str) -> QWidget:
             wrap = QWidget()
+            wrap.setAutoFillBackground(False)
+            wrap.setStyleSheet("background:transparent;")
             row = QVBoxLayout(wrap)
             row.setContentsMargins(0, SPACE_XL, 0, SPACE_SM)
             row.setSpacing(0)
@@ -3682,6 +3690,10 @@ class SettingsDialog(QDialog):
             return wrap
 
         rows_host = QWidget()
+        rows_host.setObjectName("settingsRows")
+        rows_host.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rows_host.setAutoFillBackground(False)
+        rows_host.setStyleSheet(f"QWidget#settingsRows{{background:{BG_CONTENT};}}")
         rows = QVBoxLayout(rows_host)
         rows.setSpacing(0)
         rows.setContentsMargins(INSET_CONTENT, SPACE_XL, INSET_CONTENT, SPACE_XL)
@@ -3738,8 +3750,18 @@ class SettingsDialog(QDialog):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setWidget(rows_host)
-        self._scroll.setStyleSheet("QScrollArea{background:transparent;border:none;}")
+        # Windows paints QScrollArea viewports with the OS palette (light =
+        # white). Keep the sheet on the app's glass fill, not "transparent".
+        scroll_bg = BG_CONTENT
+        self._scroll.setStyleSheet(
+            f"QScrollArea{{background:{scroll_bg};border:none;}}"
+        )
         self._scroll.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._scroll.setAutoFillBackground(False)
+        viewport = self._scroll.viewport()
+        viewport.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        viewport.setAutoFillBackground(False)
+        viewport.setStyleSheet(f"background:{scroll_bg};")
 
         foot = QHBoxLayout()
         foot.setContentsMargins(INSET_CONTENT, SPACE_SM, INSET_CONTENT, SPACE_LG)

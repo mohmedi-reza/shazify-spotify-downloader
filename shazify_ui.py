@@ -3359,6 +3359,13 @@ class FadeScrollList(QListWidget):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setUniformItemSizes(False)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Windows paints list viewports with the OS palette unless they opt out.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAutoFillBackground(False)
+        viewport = self.viewport()
+        viewport.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        viewport.setAutoFillBackground(False)
+        viewport.setStyleSheet("background:transparent;")
         self._sb_alpha = 0
         self._fade_timer = QTimer(self)
         self._fade_timer.setSingleShot(True)
