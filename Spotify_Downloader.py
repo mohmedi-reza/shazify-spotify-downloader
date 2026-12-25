@@ -4444,6 +4444,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._config = load_config()
         self.download_path = self._config.get("download_path") or self._get_default_download_path()
         self._download_path_set = bool(self._config.get("download_path"))
+        # Native folder pickers on Windows run a nested event loop, so the
+        # now-playing poll can re-enter Auto while the dialog is still up.
+        self._download_folder_prompt_open = False
+        self._auto_folder_prompt_declined = False
         self._active_threads = []  # Keep references to running threads to prevent GC crashes
         self._is_downloading = False  # Track download state for stop button
         self._youtube_gate_dialog_open = False  # one actionable fix dialog per bot-gate wave
@@ -4709,28 +4713,51 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             log.error("download path not writable: %s (%s)", self.download_path, exc)
             return False
 
+    def _adopt_default_download_path(self) -> bool:
+        """Use Music/Shazify when Auto starts before a folder was chosen."""
+        if self._download_path_set:
+            return self._ensure_download_path()
+        if not (getattr(self, "download_path", None) or "").strip():
+            self.download_path = self._get_default_download_path()
+        if not self._ensure_download_path():
+            return False
+        self._download_path_set = True
+        self._auto_folder_prompt_declined = False
+        self._config["download_path"] = self.download_path
+        save_config(self._config)
+        with contextlib.suppress(Exception):
+            self._bootstrap_library_from_folder()
+        return True
+
     def _prompt_download_location(self):
         """Prompt user to select download location. Returns True if selected."""
-        folder = QFileDialog.getExistingDirectory(
-            self,
-            "Select Download Folder",
-            os.path.expanduser("~"),
-            QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks,
-        )
-        if folder:
-            # Keep downloads contained in a "Shazify" subfolder, but avoid
-            # creating nested Shazify/Shazify/... paths when the user picked
-            # a folder that's already named Shazify.
-            if os.path.basename(folder.rstrip(os.sep)) == "Shazify":
-                self.download_path = folder
-            else:
-                self.download_path = os.path.join(folder, "Shazify")
-            self._download_path_set = True
-            self._config["download_path"] = self.download_path
-            save_config(self._config)
-            self._bootstrap_library_from_folder()
-            return True
-        return False
+        if getattr(self, "_download_folder_prompt_open", False):
+            return False
+        self._download_folder_prompt_open = True
+        try:
+            folder = QFileDialog.getExistingDirectory(
+                self,
+                "Select Download Folder",
+                os.path.expanduser("~"),
+                QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks,
+            )
+            if folder:
+                # Keep downloads contained in a "Shazify" subfolder, but avoid
+                # creating nested Shazify/Shazify/... paths when the user picked
+                # a folder that's already named Shazify.
+                if os.path.basename(folder.rstrip(os.sep)) == "Shazify":
+                    self.download_path = folder
+                else:
+                    self.download_path = os.path.join(folder, "Shazify")
+                self._download_path_set = True
+                self._auto_folder_prompt_declined = False
+                self._config["download_path"] = self.download_path
+                save_config(self._config)
+                self._bootstrap_library_from_folder()
+                return True
+            return False
+        finally:
+            self._download_folder_prompt_open = False
 
     def _toggle_link_composer(self, show: bool):
         """Search bar is always visible — shortcut just focuses it."""
@@ -6064,6 +6091,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if persist:
             save_config(self._config)
         if on:
+            self._auto_folder_prompt_declined = False
             self.set_status("Auto-download on — new tracks download themselves", "success")
             # Ensure preview is open so the toggle stays visible.
             if not self.preview_panel.is_open():
@@ -6099,10 +6127,18 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
 
         if not self._download_path_set:
-            self.set_status("Select download location for Auto…", "working")
-            if not self._prompt_download_location():
-                self.set_status("Auto-download needs a download folder", "error")
-                return
+            # Auto is background work: take the default Music/Shazify folder
+            # instead of opening Explorer on every now-playing poll.
+            if not self._adopt_default_download_path():
+                if getattr(self, "_download_folder_prompt_open", False) or getattr(
+                    self, "_auto_folder_prompt_declined", False
+                ):
+                    return
+                self.set_status("Select download location for Auto…", "working")
+                if not self._prompt_download_location():
+                    self._auto_folder_prompt_declined = True
+                    self.set_status("Auto-download needs a download folder", "error")
+                    return
         if not self._ensure_download_path():
             self.set_status("Cannot write to download folder", "error")
             return

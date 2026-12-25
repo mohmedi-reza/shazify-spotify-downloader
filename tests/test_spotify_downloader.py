@@ -5414,3 +5414,96 @@ class TestUiScale:
         assert (int(width), int(height)) == (2 * 750, 2 * 500)
         assert float(dpr) == 2.0
         assert int(screen_w) == 400  # offscreen's 800 px screen, in the new logical units
+
+
+class TestAutoDownloadFolderPrompt:
+    """Auto used to open the folder picker whenever download_path was unset.
+    The now-playing poll retries every 800ms, so on Windows that picker
+    reappeared continuously after the Auto-download click."""
+
+    TRACK = {
+        "url": "https://open.spotify.com/track/4HDbcdvtYIMLU1kuhmVHhq",
+        "title": "22",
+        "artist": "Khaciyef",
+        "cover": "",
+    }
+
+    def _window(self, tmp_path, *, writable_default=True):
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow.__new__(MainWindow)
+        win._auto_download = True
+        win._auto_done_urls = set()
+        win._current_link = ""
+        win._queue = []
+        win._history = []
+        win._download_path_set = False
+        win.download_path = str(tmp_path / "Shazify") if writable_default else str(tmp_path / "missing" / "nope")
+        win._config = {"download_path": None, "auto_download": True}
+        win._is_downloading = False
+        win._download_folder_prompt_open = False
+        win._auto_folder_prompt_declined = False
+        win._started = []
+        win.set_status = lambda *_a, **_k: None
+        win.add_queue_item = lambda *_a, **_k: None
+        def _start(url):
+            win._started.append(url)
+            win._current_link = url
+            win._is_downloading = True
+
+        win._start_download = _start
+        win._update_queue_hint = lambda: None
+        win._refresh_queue_count = lambda: None
+        win._bootstrap_library_from_folder = lambda: None
+        if not writable_default:
+            blocker = tmp_path / "missing"
+            blocker.write_text("not a directory")
+        return win
+
+    def test_auto_uses_default_folder_without_opening_the_picker(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        win = self._window(tmp_path)
+        prompts = []
+        with (
+            patch.object(sd, "save_config", lambda _cfg: None),
+            patch.object(
+                sd.MainWindow,
+                "_prompt_download_location",
+                lambda _self: prompts.append("prompt") or False,
+            ),
+        ):
+            sd.MainWindow._auto_handle_track(win, self.TRACK)
+            sd.MainWindow._auto_handle_track(win, self.TRACK)
+        assert prompts == []
+        assert win._download_path_set is True
+        assert win._config["download_path"] == win.download_path
+        assert win._started == [self.TRACK["url"]]
+
+    def test_unwritable_default_prompts_once_then_stops_retrying(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        win = self._window(tmp_path, writable_default=False)
+        prompts = []
+
+        def fake_prompt(self):
+            prompts.append("prompt")
+            return False
+
+        with (
+            patch.object(sd, "save_config", lambda _cfg: None),
+            patch.object(sd.MainWindow, "_prompt_download_location", fake_prompt),
+        ):
+            sd.MainWindow._auto_handle_track(win, self.TRACK)
+            sd.MainWindow._auto_handle_track(win, self.TRACK)
+            sd.MainWindow._auto_handle_track(win, self.TRACK)
+        assert prompts == ["prompt"]
+        assert win._auto_folder_prompt_declined is True
+        assert win._started == []
+
+    def test_nested_prompt_does_not_open_a_second_picker(self):
+        from Spotify_Downloader import MainWindow
+
+        win = MainWindow.__new__(MainWindow)
+        win._download_folder_prompt_open = True
+        assert MainWindow._prompt_download_location(win) is False
