@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Settings page** no longer picks up the Windows light palette: the scroll area stays on the same dark glass fill as the rest of the app.
 - **Folders tab** list now uses the same transparent dark styling as Queue and Downloads, instead of the Windows light list background.
 
+## [2.12.5] - 2026-12-27
+
+### Added
+- **Modernized web UX**: stronger keyboard and screen-reader support for URL entry, status updates, track selection, banner dismissal, and social controls.
+
+### Fixed
+- **Desktop preview alignment**: restored progress-line and content-edge alignment across the preview drawer and embedded preview.
+- **Plain-text safety**: playlist, track, artist, status, and counter labels no longer interpret user-supplied text as HTML.
+- **Drag-and-drop workflows**: dropped Spotify links now use the normal paste/Enter download or queue path.
+- **Cover loading**: cover threads remain cache-aware and preview/row cover fetches stay lazy until the preview is opened.
+- **Desktop search CTA**: the search row now exposes a properly sized Download action and responsive field width.
+
+### Changed
+- **Architecture**: internal playback state is separated from the public settings surface; CLI config output hides non-user state.
+- **Release metadata**: all desktop and web API version references now identify the 2.12.5 patch release.
+
 ## [2.12.4] - 2026-12-09
 
 ### Fixed
@@ -607,7 +623,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Node 20+ for webclient
 - FFmpeg + yt-dlp for audio processing
 
-[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.4...HEAD
+[Unreleased]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.5...HEAD
+[2.12.5]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.4...v2.12.5
 [2.12.4]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.3...v2.12.4
 [2.12.3]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.2...v2.12.3
 [2.12.2]: https://github.com/mohmedi-reza/shazify-spotify-downloader/compare/v2.12.1...v2.12.2

@@ -49,7 +49,8 @@ export default function ShazifyApp() {
   const [showBanner, setShowBanner] = useState(true)
 
   const handleProcess = async () => {
-    if (!playlistLink) {
+    const link = playlistLink.trim()
+    if (!link) {
       toast.error("Please enter a Spotify URL")
       return
     }
@@ -57,7 +58,7 @@ export default function ShazifyApp() {
     // validate by hostname, not substring: "evil.com/open.spotify.com" must not pass
     let host = ""
     try {
-      host = new URL(playlistLink).hostname
+      host = new URL(link).hostname
     } catch {
       host = ""
     }
@@ -80,7 +81,7 @@ export default function ShazifyApp() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ playlistUrl: playlistLink }),
+          body: JSON.stringify({ playlistUrl: link }),
           // the free-tier backend can take close to a minute to wake; past this it is stuck
           signal: AbortSignal.timeout(90_000),
         }
@@ -153,6 +154,8 @@ export default function ShazifyApp() {
             </div>
             <button
               onClick={() => setShowBanner(false)}
+              type="button"
+              aria-label="Dismiss server wake-up notice"
               className="shrink-0 rounded-lg p-1 text-amber-400 transition-colors hover:bg-amber-500/20"
             >
               <X className="h-4 w-4" />
@@ -212,10 +215,23 @@ export default function ShazifyApp() {
                   <h2 className="text-xl font-bold">Enter Spotify URL</h2>
                 </div>
 
-                <div className="flex gap-4">
+                <form
+                  className="flex flex-col gap-4 sm:flex-row"
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    if (!isProcessing) void handleProcess()
+                  }}
+                >
                   <div className="relative min-w-0 flex-1">
+                    <label htmlFor="spotify-url" className="sr-only">
+                      Spotify playlist, album, or track URL
+                    </label>
                     <Input
+                      id="spotify-url"
                       type="text"
+                      inputMode="url"
+                      autoComplete="url"
+                      aria-describedby="spotify-url-status"
                       placeholder="https://open.spotify.com/playlist/..."
                       value={playlistLink}
                       onChange={(e) => setPlaylistLink(e.target.value)}
@@ -224,8 +240,11 @@ export default function ShazifyApp() {
                     />
                   </div>
                   <Button
-                    onClick={handleProcess}
+                    type="submit"
                     disabled={isProcessing}
+                    aria-label={
+                      isProcessing ? "Fetching Spotify metadata" : "Fetch Spotify metadata"
+                    }
                     className="h-14 rounded-xl bg-linear-to-r from-green-500 to-emerald-500 px-8 text-base font-bold text-black shadow-lg shadow-green-500/25 transition-all hover:scale-105 hover:shadow-green-500/40 disabled:scale-100 disabled:opacity-50"
                   >
                     {isProcessing ? (
@@ -237,12 +256,18 @@ export default function ShazifyApp() {
                       </>
                     )}
                   </Button>
-                </div>
+                </form>
 
                 {/* Progress */}
                 <div className="mt-6 space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-sm text-gray-400">{statusMessage}</span>
+                    <span
+                      id="spotify-url-status"
+                      aria-live="polite"
+                      className="text-sm text-gray-400"
+                    >
+                      {statusMessage}
+                    </span>
                     {totalSongs > 0 && (
                       <span className="rounded-full bg-green-500/10 px-3 py-1 text-sm font-semibold text-green-400">
                         {songsDownloaded} / {totalSongs}
@@ -285,10 +310,12 @@ export default function ShazifyApp() {
                 <ScrollArea className="h-[420px]">
                   <div className="divide-y divide-white/5">
                     {tracks.map((track, index) => (
-                      <div
+                      <button
                         key={track.id || index}
+                        type="button"
                         onClick={() => setSelectedTrack(track)}
-                        className={`flex cursor-pointer items-center gap-4 px-6 py-4 transition-all hover:bg-white/5 ${
+                        aria-current={selectedTrack?.id === track.id ? "true" : undefined}
+                        className={`flex w-full cursor-pointer items-center gap-4 px-6 py-4 text-left transition-all hover:bg-white/5 focus-visible:ring-2 focus-visible:ring-green-500 focus-visible:outline-none focus-visible:ring-inset ${
                           selectedTrack?.id === track.id ? "bg-green-500/10" : ""
                         }`}
                       >
@@ -316,7 +343,7 @@ export default function ShazifyApp() {
                         {selectedTrack?.id === track.id && (
                           <div className="h-2 w-2 rounded-full bg-green-500" />
                         )}
-                      </div>
+                      </button>
                     ))}
                   </div>
                 </ScrollArea>
@@ -490,6 +517,7 @@ export default function ShazifyApp() {
                 href="https://github.com/mohmedi-reza/shazify-spotify-downloader"
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label="Shazify on GitHub"
                 className="rounded-xl p-3 text-gray-500 transition-all hover:bg-white/5 hover:text-white"
               >
                 <Github className="h-5 w-5" />
@@ -498,6 +526,7 @@ export default function ShazifyApp() {
                 href="https://www.linkedin.com/in/sunny-patel-30b460204/"
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label="Sunny Patel on LinkedIn"
                 className="rounded-xl p-3 text-gray-500 transition-all hover:bg-white/5 hover:text-white"
               >
                 <Linkedin className="h-5 w-5" />
@@ -506,6 +535,7 @@ export default function ShazifyApp() {
                 href="https://www.sunnypatel.net/"
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label="Sunny Patel's website"
                 className="rounded-xl p-3 text-gray-500 transition-all hover:bg-white/5 hover:text-white"
               >
                 <Globe className="h-5 w-5" />

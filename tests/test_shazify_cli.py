@@ -57,7 +57,14 @@ class TestRegistryParity:
 
     def test_load_config_keys_match_registry(self):
         cfg = sd.load_config()
-        expected = {s.key for s in sd.SETTINGS} | {"version", "star_prompt_shown"}
+        expected = {s.key for s in sd.SETTINGS} | {
+            "version",
+            "star_prompt_shown",
+            "setup_completed",
+            "hotkey_accessibility_nudge_shown",
+            "soft_switch",
+            "repeat_mode",
+        }
         assert set(cfg) == expected
 
     def test_scraper_kwargs_from_covers_all_wired_settings(self):

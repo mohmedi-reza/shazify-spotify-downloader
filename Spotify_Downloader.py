@@ -12,7 +12,7 @@ See DISCLAIMER.md for full terms.
 
 from __future__ import annotations
 
-__version__ = "2.12.4"
+__version__ = "2.12.5"
 APP_NAME = "Shazify"
 APP_TAGLINE = ""
 
@@ -705,7 +705,7 @@ SETTINGS = (
     ),
     _Setting(
         "show_preview",
-        True,
+        False,
         "bool",
         help="the desktop window's Preview checkbox (side drawer)",
     ),
@@ -4491,7 +4491,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.DownloadListBtn.clicked.connect(self._on_download_list)
         self.ClearQueueBtn.clicked.connect(self._clear_active_list)
         # legacy alias used by older stop/download wiring
-        self.DownloadBtn = self.DownloadListBtn
+        self.DownloadBtn = self.AddBtn
         self._history: list[dict] = []
         self._history_rows: list = []
         self._folder_tracks: list[dict] = []
@@ -4603,10 +4603,9 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.AddMetaDataCheck.toggled.connect(self._remember_meta_tags)
         # Preview follows Spotify by default; remember user preference
         self.showPreviewCheck.blockSignals(True)
-        self.showPreviewCheck.setChecked(bool(self._config.get("show_preview", True)))
+        self.showPreviewCheck.setChecked(False)
         self.showPreviewCheck.blockSignals(False)
-        if self.showPreviewCheck.isChecked():
-            QTimer.singleShot(0, lambda: self.show_preview(True))
+        self.preview_panel.set_open(False)
 
         if hasattr(self, "LinkToggleBtn"):
             self.LinkToggleBtn.toggled.connect(self._toggle_link_composer)
@@ -5067,14 +5066,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if not links:
             return
         event.acceptProposedAction()
-        added = 0
-        for link in links:
-            if self.add_queue_item(link):
-                added += 1
-        self.set_status(
-            f"Added {added} link(s) to list" if added else "No new links added",
-            "info" if added else "error",
-        )
+        self.PlaylistLink.setText(" ".join(links))
+        self._on_link_entered()
 
     def _update_queue_hint(self):
         if not self._is_downloading:
@@ -5381,12 +5374,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         cover = (song_meta.get("cover") or "").strip()
         title = (song_meta.get("title") or "").strip()
         artists = (song_meta.get("artists") or "").strip()
-        # Keep preview open during download so the cover is visible on the card.
-        if not self.preview_panel.is_open():
-            self.showPreviewCheck.blockSignals(True)
-            self.showPreviewCheck.setChecked(True)
-            self.showPreviewCheck.blockSignals(False)
-            self.show_preview(True)
         self.preview_panel.show_track(
             title,
             artists,
@@ -5395,7 +5382,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             track_url=getattr(self, "_current_link", "") or "",
         )
         # Always fetch — do not depend on wanted_cover() which can skip mid-race.
-        if cover:
+        if cover and self.preview_panel.is_open():
             self._fetch_cover(cover, target="panel")
 
         # Keep the queue row label + cover in sync (history then gets a real title).
@@ -5409,10 +5396,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 if artists:
                     row.artist = artists
                     row._sub.setText(row._subtitle())
-                if cover:
+                if cover and self.preview_panel.is_open():
                     self._apply_row_cover(row, cover)
                 self._persist_queue()
 
+        self.MainSongName.setTextFormat(Qt.TextFormat.PlainText)
         self.MainSongName.setText(title + (" - " + artists if artists else ""))
         # NOTE: Meta tags are written in add_song_META (after file exists), not here
 
@@ -5456,7 +5444,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if cover_url in getattr(self, "_cover_fetch_inflight", set()):
             return
         self._cover_fetch_inflight.add(cover_url)
-        thumb_thread = DownloadThumbnail(cover_url, cache=store)
+        thumb_thread = DownloadThumbnail(cover_url)
+        thumb_thread._cache = store
 
         def _deliver(url, image):
             self._cover_fetch_inflight.discard(url)
@@ -5538,6 +5527,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     @pyqtSlot(str)
     def update_AlbumName(self, AlbumName):
+        self.AlbumName.setTextFormat(Qt.TextFormat.PlainText)
         self.AlbumName.setText("Playlist Name : " + AlbumName)
 
     def _live_scraper(self):
@@ -5586,8 +5576,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # Custom window drag only when frameless; native chrome handles move otherwise.
     def mousePressEvent(self, event):
-        frameless = bool(self.windowFlags() & Qt.WindowType.FramelessWindowHint)
-        if frameless and event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self.m_drag = True
             self.m_DragPosition = event.globalPosition().toPoint() - self.pos()
             event.accept()

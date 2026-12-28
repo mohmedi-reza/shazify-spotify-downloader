@@ -8,6 +8,7 @@ from shazify_ui import (
     BG_CONTENT,
     BG_PAGE,
     CheckBox,
+    CounterPill,
     DownloadButton,
     FadeScrollList,
     GAP_SHELL,
@@ -169,7 +170,7 @@ class Ui_MainWindow(object):
         self.searchBar.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
         self.searchBar.setStyleSheet(SEARCH_BAR_QSS)
         search_row = QtWidgets.QHBoxLayout(self.searchBar)
-        search_row.setContentsMargins(SPACE_LG, SPACE_XS, SPACE_MD, SPACE_XS)
+        search_row.setContentsMargins(0, SPACE_XS, 0, SPACE_XS)
         search_row.setSpacing(SPACE_MD)
         self._searchIcon = LucideIconButton(
             "search", size=LUCIDE_HIT_SM, icon=LUCIDE_GLYPH
@@ -178,6 +179,7 @@ class Ui_MainWindow(object):
         self._searchIcon.setStyleSheet(
             "QPushButton{background:transparent;border:none;}"
         )
+        self._searchIcon.hide()
         search_row.addWidget(self._searchIcon)
         self.PlaylistLink = QtWidgets.QLineEdit()
         self.PlaylistLink.setObjectName("PlaylistLink")
@@ -201,12 +203,14 @@ class Ui_MainWindow(object):
             f"QLabel#searchHint{{color:{TEXT_PRIMARY};background:rgba(255,255,255,0.10);"
             f"border:none;border-radius:14px;padding:0 12px;}}"
         )
+        self.searchHint.hide()
         search_row.addWidget(self.searchHint)
         self.AddBtn = PaintedPillButton(
-            "Add", kind=PaintedPillButton.KIND_SILVER, height=36
+            "Download", kind=PaintedPillButton.KIND_SILVER, height=36
         )
         self.AddBtn.setObjectName("AddBtn")
         self.AddBtn.setMinimumWidth(72)
+        self.AddBtn.setFixedWidth(100)
         self.AddBtn.setFont(ui_font(12, bold=True))
         self.AddBtn.setAutoDefault(False)
         self.AddBtn.setDefault(False)
@@ -335,7 +339,7 @@ class Ui_MainWindow(object):
         self.playlistsTab = self.listSeg._buttons[3]
         self.queueLabel = self.queueTab
         self.historyLabel = self.historyTab
-        self.queueCount = QtWidgets.QLabel("0")
+        self.queueCount = CounterPill()
         self.queueCount.setObjectName("queueCount")
         self.queueCount.hide()
 
@@ -541,19 +545,22 @@ class Ui_MainWindow(object):
         self.AddMetaDataCheck.setObjectName("AddMetaDataCheck")
         self.AddMetaDataCheck.setText("Tags")
         self.AddMetaDataCheck.hide()
-        self.version = QtWidgets.QLabel("2.12.4", self.centralwidget)
+        self.version = QtWidgets.QLabel("2.12.5", self.centralwidget)
         self.version.setObjectName("version")
         self.version.hide()
 
         self.AlbumName = QtWidgets.QLabel("", self.centralwidget)
+        self.AlbumName.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.AlbumName.hide()
         self.MainSongName = QtWidgets.QLabel("", self.centralwidget)
+        self.MainSongName.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.MainSongName.hide()
         self.PlaylistMsg_2 = QtWidgets.QLabel("", self.centralwidget)
         self.PlaylistMsg_2.hide()
         self.Select_Home = QtWidgets.QPushButton("", self.centralwidget)
         self.Select_Home.hide()
         self.CounterLabel = self.queueCount
+        self.CounterLabel.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.horizontalLayoutWidget_5 = QtWidgets.QWidget(self.centralwidget)
         self.horizontalLayoutWidget_5.hide()
         self.horizontalLayoutWidget_5.setLayout(QtWidgets.QHBoxLayout())
@@ -574,7 +581,7 @@ class Ui_MainWindow(object):
                 "Paste Spotify link (track, album or playlist)…",
             )
         )
-        self.AddBtn.setText(_translate("MainWindow", "Add"))
+        self.AddBtn.setText(_translate("MainWindow", "Download"))
         self.ClearQueueBtn.setText(_translate("MainWindow", "Clear"))
         self.NewPlaylistBtn.setText(_translate("MainWindow", "+ New playlist"))
         self.DownloadListBtn.setText(_translate("MainWindow", "Download"))

@@ -473,7 +473,20 @@ def cmd_config(args) -> int:
             else:
                 cfg[key] = value
         app.save_config(cfg)
-    visible = {k: v for k, v in cfg.items() if k not in ("version", "star_prompt_shown")}
+    visible = {
+        k: v
+        for k, v in cfg.items()
+        if k
+        not in (
+            "version",
+            "star_prompt_shown",
+            "setup_completed",
+            "hotkey_accessibility_nudge_shown",
+            "soft_switch",
+            "repeat_mode",
+            "last_playback",
+        )
+    }
     if args.json:
         print(json.dumps(visible, ensure_ascii=False, indent=2))
     else:

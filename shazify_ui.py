@@ -668,6 +668,7 @@ class StatusBanner(QFrame):
         layout.addWidget(self._dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._body = QLabel()
+        self._body.setTextFormat(Qt.TextFormat.PlainText)
         self._body.setFont(ui_font(12))
         self._body.setWordWrap(True)
         self._body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -698,6 +699,9 @@ class StatusBanner(QFrame):
         # Always keep the full message on hover — wrap shows most of it in-place.
         self.setToolTip(plain_tooltip(shown) if shown and shown != "Ready" else "")
         self.updateGeometry()
+
+    def textFormat(self):
+        return self._body.textFormat()
 
     @classmethod
     def infer_kind(cls, text: str) -> str:
@@ -785,6 +789,12 @@ class CounterPill(QFrame):
 
     def text(self) -> str:
         return self._value.text()
+
+    def textFormat(self):
+        return self._value.textFormat()
+
+    def setTextFormat(self, text_format) -> None:
+        self._value.setTextFormat(text_format)
 
     def setText(self, text: str) -> None:
         self._value.setText(text or "Songs downloaded 0")
@@ -1787,7 +1797,7 @@ class PreviewPanel(QFrame):
     OPEN_WIDTH = 292
     TUCK = 5
     INSET = 24
-    COVER = 200
+    COVER = 204
     EMPTY_TITLE = "Spotify isn’t running"
     EMPTY_HINT = "Open Spotify and play anything — Shazify notices automatically."
     add_requested = pyqtSignal()
@@ -1825,15 +1835,19 @@ class PreviewPanel(QFrame):
             self.setStyleSheet(
                 "QFrame#previewPanel{background:transparent;border:none;}"
             )
+            self._body = self
         else:
             # Legacy floating drawer (tests / older hosts).
             if card is not None:
                 height = max(card.height() - 20, 420)
                 self.setGeometry(card.x() + card.width() - self.TUCK, card.y() + 10, 0, height)
                 self.stackUnder(card)
-            root = QVBoxLayout(self)
+            self._body = QWidget(self)
+            self._body.setGeometry(0, 0, self.OPEN_WIDTH, max(self.height(), 420))
+            self._body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+            root = QVBoxLayout(self._body)
             root.setContentsMargins(
-                self.TUCK + INSET_PANEL, SPACE_2XL, INSET_PANEL, SPACE_XL
+                28, SPACE_2XL, 28, SPACE_XL
             )
         root.setSpacing(0)
         root.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
@@ -1846,16 +1860,22 @@ class PreviewPanel(QFrame):
         root.addSpacing(SPACE_MD)
 
         self._content_w = self.COVER
-        self._title = QLabel(self.EMPTY_TITLE)
+        self._title = ElidedLabel(ui_font(16, bold=True), self._body)
+        self._title.setText(self.EMPTY_TITLE)
+        self._title.setTextFormat(Qt.TextFormat.PlainText)
         self._title.setFont(ui_font(16, bold=True))
         self._title.setStyleSheet(f"color:{TEXT_PRIMARY};background:transparent;")
         self._title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self._title.setWordWrap(True)
-        self._title.setMinimumWidth(120)
-        self._title.setMaximumWidth(self._content_w)
-        root.addWidget(self._title, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._title.setMinimumWidth(self.COVER)
+        self._title.setMaximumWidth(self.COVER)
+        root.addWidget(
+            self._title,
+            0,
+            Qt.AlignmentFlag.AlignHCenter if self._embedded else Qt.AlignmentFlag.AlignLeft,
+        )
 
         self._artist = QLabel(self.EMPTY_HINT)
+        self._artist.setTextFormat(Qt.TextFormat.PlainText)
         self._artist.setFont(ui_font(12))
         self._artist.setStyleSheet(f"color:{TEXT_MUTED};background:transparent;")
         self._artist.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -1865,6 +1885,7 @@ class PreviewPanel(QFrame):
         root.addWidget(self._artist, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self._year = Tag(ui_font(12))
+        self._year.setTextFormat(Qt.TextFormat.PlainText)
         self._year.hide()
         root.addWidget(self._year, 0, Qt.AlignmentFlag.AlignHCenter)
         root.addSpacing(SPACE_MD)
@@ -1980,12 +2001,15 @@ class PreviewPanel(QFrame):
         root.addLayout(credit_row)
         root.addSpacing(SPACE_MD)
 
-        self._progress = ProgressLine()
-        self._progress.setFixedHeight(ProgressLine.THICKNESS)
+        self._progress = ProgressLine(self._body)
+        self._progress.setFixedHeight(max(4, ProgressLine.THICKNESS))
+        self._progress.setFixedWidth(self.COVER)
         self._progress.hide()
-        root.addWidget(self._progress)
+        if self._embedded:
+            root.addWidget(self._progress)
+        else:
+            root.addWidget(self._progress, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        self._body = self
 
         self.add_btn.clicked.connect(self.add_requested.emit)
         self.download_btn.clicked.connect(self.download_requested.emit)
@@ -1995,6 +2019,9 @@ class PreviewPanel(QFrame):
         # Always clickable — handlers report "nothing playing" if empty.
         for btn in (self.copy_btn, self.add_btn, self.download_btn, self._auto_toggle):
             btn.setEnabled(True)
+        if not self._embedded:
+            self._align_card_progress()
+            QTimer.singleShot(0, self._align_card_progress)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.auto_btn:
@@ -2064,18 +2091,53 @@ class PreviewPanel(QFrame):
         end = QSize(self.OPEN_WIDTH if open_ else 0, self.height())
         if self._animation is not None:
             self._animation.stop()
-        # Instant open — avoids half-drawn messy frames during animation
-        self.resize(end)
+        try:
+            animations_on = int(self.style().styleHint(
+                0
+            )) > 0
+        except Exception:
+            animations_on = True
+        if not animations_on:
+            self.resize(end)
+            self._animation = None
+            return
+        self._animation = QPropertyAnimation(self, b"size", self)
+        self._animation.setDuration(260)
+        self._animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._animation.setStartValue(QSize(self.width(), self.height()))
+        self._animation.setEndValue(end)
+        self._animation.start()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if not self._embedded:
+        if self._embedded:
+            # Keep text / Auto CTA within the column with comfortable side inset.
+            avail = max(140, self.width() - 44)
+            self._content_w = avail
+            for w in (self._title, self._artist, self._link, self._status, self.auto_btn):
+                w.setMaximumWidth(avail)
             return
-        # Keep text / Auto CTA within the column with comfortable side inset.
-        avail = max(140, self.width() - 44)
-        self._content_w = avail
-        for w in (self._title, self._artist, self._link, self._status, self.auto_btn):
-            w.setMaximumWidth(avail)
+        if getattr(self, "_body", None) is not None:
+            self._body.setGeometry(0, 0, self.OPEN_WIDTH, max(self.height(), 420))
+        self._align_card_progress()
+
+    def _align_card_progress(self) -> None:
+        """Legacy drawer: keep its progress line at the card's progress height."""
+        if self._card_progress is None:
+            return
+        host = self.parentWidget()
+        if host is None:
+            host = self.window()
+        if host is None:
+            return
+        global_point = self._card_progress.mapTo(host, QPoint(0, 0))
+        local_point = self._body.mapFrom(host, global_point)
+        self._progress.setGeometry(
+            28,
+            local_point.y(),
+            self.COVER,
+            max(4, self._card_progress.height()),
+        )
 
     def clear_now_playing(self) -> None:
         """Reset to idle empty state — no stale title, link, or cover."""
